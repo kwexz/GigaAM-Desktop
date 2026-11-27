@@ -122,6 +122,10 @@ fn load_summary(id:String,state:tauri::State<'_,Arc<Mutex<Store>>>)->Result<Stri
 #[tauri::command]
 fn save_summary(id:String,text:String,state:tauri::State<'_,Arc<Mutex<Store>>>)->Result<(),String>{lock_store(&state)?.save_summary(&id,&text).map_err(|e|e.to_string())}
 #[tauri::command]
+fn load_comments(id:String,state:tauri::State<'_,Arc<Mutex<Store>>>)->Result<String,String>{lock_store(&state)?.load_comments(&id).map_err(|e|e.to_string())}
+#[tauri::command]
+fn save_comments(id:String,text:String,state:tauri::State<'_,Arc<Mutex<Store>>>)->Result<(),String>{lock_store(&state)?.save_comments(&id,&text).map_err(|e|e.to_string())}
+#[tauri::command]
 fn save_summary_export(id:String,path:String,state:tauri::State<'_,Arc<Mutex<Store>>>)->Result<(),String>{let text=lock_store(&state)?.load_summary(&id).map_err(|e|e.to_string())?;std::fs::write(path,text).map_err(|e|e.to_string())}
 
 #[tauri::command]
@@ -168,7 +172,9 @@ async fn google_drive_prepare_folder() -> Result<String,String> {
 async fn google_drive_upload(id: String, app: tauri::AppHandle, state: tauri::State<'_, Arc<Mutex<Store>>>) -> Result<(),String> {
     // Prepare the same timeline-aligned mix used by Desktop playback.
     if lock_store(&state)?.get(&id).map_err(|e|e.to_string())?.is_some_and(|record|matches!(record.kind,TranscriptionKind::Live)) {
-        mixed_session_audio(id.clone(),app.clone())?;
+        let mix_id = id.clone();
+        let mix_app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || mixed_session_audio(mix_id, mix_app)).await.map_err(|_| "Audio preparation task failed")??;
     }
     queue_drive_snapshot(id,None,app,state).await
 }
@@ -672,7 +678,7 @@ async fn cancel_transcription(
 }
 
 #[tauri::command]
-fn retry_transcription(
+async fn retry_transcription(
     id: String,
     state: tauri::State<'_, Arc<Mutex<Store>>>,
     worker: tauri::State<'_, WorkerHandle>,
@@ -685,7 +691,9 @@ fn retry_transcription(
         .map_err(|error| error.to_string())?
         .is_some_and(|record| record.kind == TranscriptionKind::Live);
     if live {
-        let mixed = mixed_session_audio(id.clone(), app)?;
+        let mix_id = id.clone();
+        let mixed = tauri::async_runtime::spawn_blocking(move || mixed_session_audio(mix_id, app))
+            .await.map_err(|_| "Audio preparation task failed")??;
         lock_store(&state)?
             .set_audio_path(&id, Some(&mixed))
             .map_err(|error| error.to_string())?;
@@ -866,6 +874,10 @@ struct TrackOffset {
 }
 
 #[tauri::command]
+async fn prepare_mixed_session_audio(id: String, app: tauri::AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || mixed_session_audio(id, app)).await.map_err(|_| "Audio preparation task failed")?
+}
+
 fn mixed_session_audio(id: String, app: tauri::AppHandle) -> Result<String, String> {
     if id.is_empty() || id.contains(['/', '\\']) || id.contains("..") {
         return Err("invalid transcription ID".into());
@@ -1689,6 +1701,8 @@ pub fn run() {
             set_summary_api_key,
             load_summary,
             save_summary,
+            load_comments,
+            save_comments,
             save_summary_export,
             google_drive_connect,
             google_drive_disconnect,
@@ -1726,7 +1740,7 @@ pub fn run() {
             export_transcription,
             save_export,
             session_audio_files,
-            mixed_session_audio,
+            prepare_mixed_session_audio,
             update_segment_text,
             rename_speaker,
             update_segment_group,
@@ -1754,6 +1768,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+
 
     #[test]
     fn generated_ids_are_unique() {

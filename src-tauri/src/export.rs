@@ -61,6 +61,9 @@ pub fn export(
 }
 
 fn labeled_text(segment: &TranscriptSegment, multi_source: bool) -> String {
+    if let Some(speaker) = segment.speaker_id.as_deref().filter(|name| !name.trim().is_empty()) {
+        return format!("{speaker}: {}", segment.text);
+    }
     if !multi_source {
         return segment.text.clone();
     }
@@ -157,5 +160,14 @@ mod tests {
                 .unwrap()
                 .contains("Микрофон: Привет")
         );
+    }
+
+    #[test]
+    fn renamed_speakers_are_exported_for_all_text_formats() {
+        let mut segments = segments();
+        segments[0].speaker_id = Some("Анна".into());
+        for format in [ExportFormat::Txt, ExportFormat::Srt, ExportFormat::Vtt] {
+            assert!(export(&segments, format).unwrap().contains("Анна: Привет"));
+        }
     }
 }

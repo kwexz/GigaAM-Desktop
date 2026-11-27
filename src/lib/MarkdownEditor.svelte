@@ -11,7 +11,13 @@
 		void import('@toast-ui/editor').then(({ default: Editor }) => {
 			if (disposed) return;
 			const dark = document.body.dataset.theme === 'dark' || (!document.body.dataset.theme && window.matchMedia('(prefers-color-scheme: dark)').matches);
-			editor = new Editor({ el: root, initialValue: value, initialEditType: 'wysiwyg', previewStyle: 'tab', height: '100%', usageStatistics: false, hideModeSwitch: false, theme: dark ? 'dark' : undefined, toolbarItems: [['heading', 'bold', 'italic'], ['ul', 'ol'], ['quote', 'code']] });
+			editor = new Editor({ el: root, initialValue: value, initialEditType: 'wysiwyg', previewStyle: 'tab', height: '100%', usageStatistics: false, hideModeSwitch: false, theme: dark ? 'dark' : undefined, toolbarItems: [['heading', 'bold', 'italic'], ['ul', 'ol'], ['quote', 'code'], ['image']], hooks: { addImageBlobHook(blob, callback) {
+				if (!['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(blob.type) || blob.size > 10 * 1024 * 1024) { window.alert('Unsupported image type or image exceeds 10 MB.'); return; }
+				const reader = new FileReader();
+				reader.onload = () => { if (typeof reader.result === 'string') callback(reader.result, 'image'); };
+				reader.onerror = () => window.alert('Could not read image.');
+				reader.readAsDataURL(blob);
+			} } });
 			editor.on('change', () => { value = editor!.getMarkdown(); });
 		}).catch(() => { if (!disposed) unavailable = true; });
 		return () => { disposed = true; editor?.destroy(); };

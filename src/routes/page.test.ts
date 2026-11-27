@@ -62,6 +62,52 @@ function mockBackend(options: { installed?: boolean; items?: Item[] } = {}) {
 }
 
 describe('GigaAM page', () => {
+	it('loads comments independently when switching recordings', async () => {
+		const other = { ...historyItem, id: 'tx-2', source_filename: 'other.wav' };
+		mockBackend({ items: [historyItem, other] });
+		const backend = invoke.getMockImplementation()!;
+		invoke.mockImplementation((command: string, ...args: unknown[]) => {
+			if (command === 'load_comments') return Promise.resolve((args[0] as { id: string }).id === 'tx-1' ? 'First note' : 'Second note');
+			return backend(command, ...args);
+		});
+		render(Page);
+		await fireEvent.click(await screen.findByText('meeting.wav'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Комментарии' }));
+		await screen.findByText('First note');
+		await fireEvent.click(await screen.findByText('other.wav'));
+		await screen.findByText('Second note');
+		expect(screen.queryByText('First note')).toBeNull();
+	});
+	it('persists the accessible speaker column width across remounts', async () => {
+		localStorage.removeItem('gigaam-speaker-width');
+		mockBackend({ items: [historyItem] });
+		const view = render(Page);
+		await fireEvent.click(await screen.findByText('meeting.wav'));
+		const range = screen.getByRole('slider', { name: 'Ширина колонки говорящего' }) as HTMLInputElement;
+		await fireEvent.input(range, { target: { value: '200' } });
+		expect(localStorage.getItem('gigaam-speaker-width')).toBe('200');
+		view.unmount();
+		render(Page);
+		await fireEvent.click(await screen.findByText('meeting.wav'));
+		expect((screen.getByRole('slider', { name: 'Ширина колонки говорящего' }) as HTMLInputElement).value).toBe('200');
+		localStorage.removeItem('gigaam-speaker-width');
+	});
+	it('keeps the window interactive while mixed audio is prepared', async () => {
+		mockBackend({ items: [{ ...historyItem, kind: 'live' }] });
+		const backend = invoke.getMockImplementation()!;
+		let finish!: (path: string) => void;
+		invoke.mockImplementation((command: string, ...args: unknown[]) => {
+			if (command === 'session_audio_files') return Promise.resolve(['mic.wav', 'system.wav']);
+			if (command === 'prepare_mixed_session_audio') return new Promise<string>((resolve) => { finish = resolve; });
+			return backend(command, ...args);
+		});
+		render(Page);
+		await fireEvent.click(await screen.findByText('meeting.wav'));
+		await waitFor(() => expect(invoke).toHaveBeenCalledWith('prepare_mixed_session_audio', { id: historyItem.id }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Комментарии' }));
+		expect(screen.getByText('Добавить комментарий')).toBeTruthy();
+		finish('mixed.wav');
+	});
 	it('Escape closes phrase editing without deselecting the recording', async () => {
 		mockBackend({ items: [historyItem] }); render(Page);
 		await fireEvent.click(await screen.findByText('meeting.wav'));

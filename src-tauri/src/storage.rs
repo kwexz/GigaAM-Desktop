@@ -44,6 +44,15 @@ impl Store {
         self.load_summary(id)?;
         self.connection.execute("INSERT INTO summaries(recording_id,text) VALUES(?1,?2) ON CONFLICT(recording_id) DO UPDATE SET text=excluded.text",params![id,text])?;Ok(())
     }
+    pub fn load_comments(&self, id: &str) -> rusqlite::Result<String> {
+        self.connection.execute_batch("CREATE TABLE IF NOT EXISTS recording_comments(recording_id TEXT PRIMARY KEY REFERENCES transcriptions(id) ON DELETE CASCADE,text TEXT NOT NULL)")?;
+        Ok(self.connection.query_row("SELECT text FROM recording_comments WHERE recording_id=?1", [id], |row| row.get(0)).optional()?.unwrap_or_default())
+    }
+    pub fn save_comments(&self, id: &str, text: &str) -> rusqlite::Result<()> {
+        self.load_comments(id)?;
+        self.connection.execute("INSERT INTO recording_comments(recording_id,text) VALUES(?1,?2) ON CONFLICT(recording_id) DO UPDATE SET text=excluded.text", params![id,text])?;
+        Ok(())
+    }
     pub fn restored_snapshot(&self, remote_id:&str)->rusqlite::Result<Option<String>> {
         self.connection.execute_batch("CREATE TABLE IF NOT EXISTS drive_restores(remote_id TEXT PRIMARY KEY,local_id TEXT NOT NULL REFERENCES transcriptions(id) ON DELETE CASCADE)")?;
         self.connection.query_row("SELECT local_id FROM drive_restores WHERE remote_id=?1",[remote_id],|row|row.get(0)).optional()
@@ -978,6 +987,50 @@ fn map_segment(row: &rusqlite::Row<'_>) -> rusqlite::Result<TranscriptSegment> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn renamed_speakers_survive_reopen_and_export() {
+        use crate::export::{export, ExportFormat};
+        let dir = std::env::temp_dir().join(format!("gigaam-speakers-{}", crate::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.sqlite");
+        let id = "speaker-export";
+        {
+            let mut store = super::Store::open(&path).unwrap();
+            store.enqueue_batch(&[transcription(id, TranscriptionStatus::Completed)]).unwrap();
+            for (index, track) in [SourceTrack::Microphone, SourceTrack::System, SourceTrack::File].into_iter().enumerate() {
+                let mut segment = TranscriptSegment::new(id, index, index as f64, index as f64 + 0.5, format!("text{index}"), track, SegmentState::Final).unwrap();
+                if index < 2 { segment.speaker_id = Some("Speaker 1".into()); }
+                store.append_segment(&segment).unwrap();
+            }
+            store.rename_speaker(id, SourceTrack::Microphone, Some("Speaker 1"), Some("Анна")).unwrap();
+            store.rename_speaker(id, SourceTrack::File, None, Some("Иван")).unwrap();
+        }
+        {
+            let store = super::Store::open(&path).unwrap();
+            let segments = store.segments(id).unwrap();
+            for format in [ExportFormat::Txt, ExportFormat::Srt, ExportFormat::Vtt] {
+                let text = export(&segments, format).unwrap();
+                assert!(text.contains("Анна: text0"));
+                assert!(text.contains("Speaker 1: text1"));
+                assert!(text.contains("Иван: text2"));
+            }
+            let json = export(&segments, ExportFormat::Json).unwrap();
+            assert!(json.contains("Анна") && json.contains("Иван"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn comments_are_isolated_from_summaries_and_other_recordings() {
+        let mut store = super::Store::memory().unwrap();
+        let first = transcription("comment-one", TranscriptionStatus::Completed);
+        let second = transcription("comment-two", TranscriptionStatus::Completed);
+        store.enqueue_batch(&[first.clone(), second.clone()]).unwrap();
+        store.save_summary(&first.id, "summary").unwrap();
+        store.save_comments(&first.id, "**note** ![image](data:image/png;base64,AA==)").unwrap();
+        assert_eq!(store.load_comments(&first.id).unwrap(), "**note** ![image](data:image/png;base64,AA==)");
+        assert_eq!(store.load_comments(&second.id).unwrap(), "");
+        assert_eq!(store.load_summary(&first.id).unwrap(), "summary");
+    }
     #[test]
     fn rename_speaker_only_changes_matching_track_and_name() {
         let mut store = super::Store::memory().unwrap();

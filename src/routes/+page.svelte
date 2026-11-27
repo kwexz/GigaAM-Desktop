@@ -166,6 +166,21 @@
 	let summaryFor = $state('');
 	let summaryTaskId = $state('');
 	let summaryMode = $state(false);
+	let commentsMode = $state(false);
+	let commentsText = $state('');
+	let commentsDraft = $state('');
+	let commentsEditing = $state(false);
+	let commentsSaving = $state(false);
+	async function saveComments() {
+		if (!selected || commentsSaving) return;
+		const id = selected.id, text = commentsDraft;
+		commentsSaving = true;
+		try {
+			await invoke('save_comments', { id, text });
+			if (selectedId === id) { commentsText = text; commentsEditing = false; }
+		} catch { error = locale === 'ru' ? 'Не удалось сохранить комментарии.' : 'Could not save comments.'; }
+		finally { commentsSaving = false; }
+	}
 	let summaryEditing = $state(false);
 	let summaryDraft = $state('');
 	let summaryStarted = $state(0);
@@ -185,9 +200,9 @@
 		summarySaveTimer = setTimeout(() => { void persistSummary(id, text); }, 500);
 	}
 	async function persistSummary(id: string, text: string) {
-		if (!id) return; summarySaving = true;
-		try { await invoke('save_summary', { id, text }); }
-		catch { error = locale === 'ru' ? 'Не удалось сохранить саммари' : 'Could not save summary'; }
+		if (!id) return false; summarySaving = true;
+		try { await invoke('save_summary', { id, text }); return true; }
+		catch { error = locale === 'ru' ? 'Не удалось сохранить саммари' : 'Could not save summary'; return false; }
 		finally { summarySaving = false; }
 	}
 	async function summarizeLocal() {
@@ -199,7 +214,7 @@
 			if (summarySource === 'api' && summaryApiKey) { await invoke('set_summary_api_key', { key: summaryApiKey, endpoint: summaryEndpoint }); }
 			if (summaryCancelled) return;
 			const prompt = summaryPrompt.trim(); if (!prompt) throw new Error('Введите промпт суммаризации');
-			const text = summarySource === 'api' ? await invoke<string>('summarize_api', { id, endpoint: summaryEndpoint, model: summaryModel, prompt }) : summarySource === 'gguf' ? await invoke<string>('summarize_gguf', { id, modelPath: ggufPath, prompt }) : await invoke<string>('summarize_ollama', { id, model: ollamaModel, prompt }); if (summaryCancelled) return; await persistSummary(id, text); completed = true; if (selectedId === id) { summaryText = text; summaryTab = 'summary'; }
+			const text = summarySource === 'api' ? await invoke<string>('summarize_api', { id, endpoint: summaryEndpoint, model: summaryModel, prompt }) : summarySource === 'gguf' ? await invoke<string>('summarize_gguf', { id, modelPath: ggufPath, prompt }) : await invoke<string>('summarize_ollama', { id, model: ollamaModel, prompt }); if (summaryCancelled) return; completed = await persistSummary(id, text); if (selectedId === id) { summaryText = text; summaryTab = 'summary'; }
 		}
 		catch (cause) { if (!summaryStopping) error = String(cause); }
 		finally { if (completed) { summaryElapsed = (Date.now() - summaryStarted) / 1000; summaryElapsedFor = id; } summaryBusy = false; summaryStopping = false; summaryTaskId = ''; }
@@ -451,6 +466,18 @@
 	let model = $state({ installed: false, downloading: false, downloaded_bytes: 0, total_bytes: 1, error: null as string | null });
 	let sidebarMode = $state<'files' | 'record'>('files');
 	let sidebarWidth = $state(310);
+	let speakerWidth = $state(120);
+	function setSpeakerWidth(value: number) {
+		speakerWidth = Math.max(58, Math.min(300, value));
+		try { localStorage.setItem('gigaam-speaker-width', String(speakerWidth)); } catch { /* Storage can be unavailable. */ }
+	}
+	function startSpeakerResize(event: PointerEvent) {
+		event.preventDefault();
+		const start = event.clientX, width = speakerWidth;
+		const move = (next: PointerEvent) => setSpeakerWidth(width + next.clientX - start);
+		const end = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', end); window.removeEventListener('pointercancel', end); };
+		window.addEventListener('pointermove', move); window.addEventListener('pointerup', end); window.addEventListener('pointercancel', end);
+	}
 	let resizingSidebar = $state(false);
 	let busy = $state(false);
 	let audio = $state<HTMLAudioElement>();
@@ -573,7 +600,10 @@
 	}
 
 	async function selectItem(id: string) {
+		if (id !== selectedId && commentsEditing && commentsDraft !== commentsText && !window.confirm(locale === 'ru' ? 'Не сохранённые комментарии будут потеряны. Продолжить?' : 'Unsaved comments will be lost. Continue?')) return;
 		summaryEditing = false;
+		commentsEditing = false; commentsText = ''; commentsDraft = '';
+		if (!browserMode) void invoke<string>('load_comments', { id }).then((text) => { if (selectedId === id) commentsText = text; }).catch(() => { if (selectedId === id) error = locale === 'ru' ? 'Не удалось загрузить комментарии.' : 'Could not load comments.'; });
 		if (!browserMode) void invoke<string>('load_summary', { id }).then((text) => { if (selectedId === id) { summaryFor = id; summaryText = text; } }).catch(() => {});
 		if (pendingMerge && pendingMerge.localId !== id) { pendingMerge = null; confirmMerge = false; }
 		if (editingNameId === id) return;
@@ -934,7 +964,7 @@
 	async function loadMixed(id: string) {
 		mixing = true;
 		try {
-			const mixed = await invoke<string>('mixed_session_audio', { id });
+			const mixed = await invoke<string>('prepare_mixed_session_audio', { id });
 			if (selectedId === id) mixedSrc = mixed;
 		} catch (err) {
 			if (selectedId === id) {
@@ -1079,6 +1109,7 @@
 	}
 
 	onMount(() => {
+		try { const width = Number(localStorage.getItem('gigaam-speaker-width')); if (width >= 58 && width <= 300) speakerWidth = width; } catch { /* Keep default. */ }
 		try { summaryPrompt = localStorage.getItem('gigaam-summary-prompt') ?? summaryPrompt; } catch { /* Keep default. */ }
 		void fetch('https://api.github.com/repos/kwexz/GigaAM-Desktop/releases/latest', { signal: AbortSignal.timeout(5000) }).then((response) => response.ok ? response.json() : null).then((release) => { if (release && !release.prerelease && !release.draft && typeof release.tag_name === 'string') updateAvailable = newerStableVersion(__APP_VERSION__, release.tag_name); }).catch(() => {});
 		try { diarizationModel = localStorage.getItem('gigaam-diarization-model') ?? ''; } catch { /* Keep empty. */ }
@@ -1180,7 +1211,7 @@
 
 
 
-<div class="app-shell" style={`--sidebar-width:${sidebarWidth}px`}>
+<div class="app-shell" style={`--sidebar-width:${sidebarWidth}px;--speaker-width:${speakerWidth}px`}>
 	{#if browserMode && capabilities.system_audio === 'optional'}<span class="hint" role="note">{locale === 'ru' ? 'Системное аудио доступно только если браузер вернул аудиодорожку.' : 'System audio is available only when the browser returns an audio track.'}</span>{/if}
 	{#if !model.installed && !browserMode}<div class="model-banner"><div><strong>{locale === 'ru' ? 'Требуется модель распознавания' : 'Recognition model required'}</strong><span>{(model.total_bytes / 1024 / 1024).toFixed(0)} MB</span>{#if model.downloading}<progress max={model.total_bytes} value={model.downloaded_bytes}></progress>{/if}</div>{#if model.downloading}<button onclick={() => invoke('cancel_model_download')}>{t.cancel}</button>{:else}<button onclick={() => invoke('download_model')}>{model.error ? t.retry : locale === 'ru' ? 'Загрузить' : 'Download'}</button>{/if}</div>{/if}
 	<header>
@@ -1202,7 +1233,7 @@
 					{@const item = items.find((entry) => entry.id === node.id)}
 					{#if item}<button data-testid="recording-item" class="item tree-recording" class:selected={selectedId === item.id} onclick={() => void selectItem(item.id)} ondblclick={() => beginRename(item, 'list')}><span class="status" data-status={item.status}></span><span class="item-copy">{#if editingNameId === item.id && editingNamePlace === 'list'}<input class="rename-input" data-place="list" bind:value={editingName} onclick={(event) => event.stopPropagation()} onkeydown={(event) => { if (event.key === 'Enter') void commitRename(); if (event.key === 'Escape') editingNameId = ''; }} onblur={() => void commitRename()} />{:else}<strong>{item.source_filename}</strong><small class="item-meta"><span>{duration(item.duration_seconds)}</span><time datetime={new Date(item.created_ms).toISOString()}>{new Date(item.created_ms).toLocaleDateString(locale === 'ru' ? 'ru-RU' : 'en-US')}</time></small>{/if}</span></button>{/if}
 				{/if}
-				{#if node.kind === 'recording'}<button class="tree-delete" aria-label={locale === 'ru' ? 'Удалить запись' : 'Delete recording'} onclick={async () => { await selectItem(node.id); requestDelete(); }}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7" /></svg></button>{/if}{#if node.kind === 'folder'}<button class="tree-delete" aria-label={locale === 'ru' ? 'Удалить папку' : 'Delete folder'} title={locale === 'ru' ? 'Удалить папку, сохранив записи' : 'Delete folder, keep recordings'} onclick={() => { deletingFolder = node.id; folderDialog = 'delete'; }}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7" /></svg></button>{/if}
+				{#if node.kind === 'recording'}<button class="tree-delete" aria-label={locale === 'ru' ? 'Удалить запись' : 'Delete recording'} onclick={async () => { await selectItem(node.id); if (selectedId === node.id) requestDelete(); }}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7" /></svg></button>{/if}{#if node.kind === 'folder'}<button class="tree-delete" aria-label={locale === 'ru' ? 'Удалить папку' : 'Delete folder'} title={locale === 'ru' ? 'Удалить папку, сохранив записи' : 'Delete folder, keep recordings'} onclick={() => { deletingFolder = node.id; folderDialog = 'delete'; }}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7" /></svg></button>{/if}
 				</div>
 			{/each}
 			</div>
@@ -1222,8 +1253,13 @@
 		{#if recording}<div class="live-strip"><strong>REC</strong><span>{new Date(Math.max(0, paused ? pausedElapsed : uiNow - liveStarted)).toISOString().slice(11,19)}</span>{#if paused}<span class="pause-blink">{locale === 'ru' ? 'Пауза' : 'Paused'}</span>{/if}{#if !modelReady}<span>{locale === 'ru' ? 'Загрузка модели…' : 'Loading model…'}</span>{:else}<span>MIC <i style={`--level:${Math.min(1,micLevel*4)}`}></i></span><span>SYS <i style={`--level:${Math.min(1,systemLevel*4)}`}></i></span>{/if}</div>{/if}
 		{#if selected}
 			<div class="document-head"><div class="document-title">{#if editingNameId === selected.id && editingNamePlace === 'header'}<input class="title-rename rename-input" data-place="header" bind:value={editingName} onkeydown={(event) => { if (event.key === 'Enter') void commitRename(); if (event.key === 'Escape') { editingNameId = ''; editingNamePlace = ''; } }} onblur={() => void commitRename()} />{:else}<h1><button class="title-button" onclick={() => beginRename(selected, 'header')} title={locale === 'ru' ? 'Переименовать' : 'Rename'}>{selected.source_filename}</button></h1>{/if}</div><div class="document-meta"><p><span>{selected.status === 'completed' ? duration(selected.duration_seconds) : `${statuses[locale][selected.status]}${selected.total_chunks ? ` · ${selected.completed_chunks} / ${selected.total_chunks}` : ''}`}{friendlyError(selected) ? ` · ${friendlyError(selected)}` : ''}</span>{#if selectedPath}<button class="path-link" title={locale === 'ru' ? 'Показать файл' : 'Show file'} onclick={() => void reveal(selectedPath)}>{selectedPath}</button>{/if}</p></div>{#if selected.status !== 'completed' && selected.total_chunks}<progress class="transcribe-progress" max={selected.total_chunks} value={selected.completed_chunks}></progress>{:else if audioSrc}<div class="player-row">{#key audioSrc}<audio bind:this={audio} src={browserMode ? audioSrc : convertFileSrc(audioSrc)} ontimeupdate={() => playhead = audio?.currentTime ?? 0} onloadedmetadata={updatePlaybackDuration} ondurationchange={updatePlaybackDuration} onplay={() => audioPaused = false} onpause={() => audioPaused = true} onerror={audioFailed} controls></audio>{/key}{#if mixing}<span class="mix-hint">{locale === 'ru' ? 'Готовим общий звук…' : 'Preparing mixed audio…'}</span>{/if}</div>{/if}</div>
-			<section class="transcript" class:summary-editing={summaryMode && summaryEditing}>
-				{#if summaryMode}
+			<section class="transcript" class:summary-editing={(summaryMode && summaryEditing) || (commentsMode && commentsEditing)}>
+				{#if commentsMode}
+					<h2>{locale === 'ru' ? 'Комментарии' : 'Comments'}</h2>
+					{#if commentsEditing}
+						<div class="summary-edit-workspace"><MarkdownEditor bind:value={commentsDraft} /><div class="edit-actions"><button class="primary" disabled={commentsSaving} onclick={() => void saveComments()}>{locale === 'ru' ? 'Сохранить' : 'Save'}</button><button class="ghost" disabled={commentsSaving} onclick={() => commentsEditing = false}>{t.cancel}</button></div></div>
+					{:else}<button class="summary-edit-target" onclick={() => { commentsDraft = commentsText; commentsEditing = true; }}>{#if commentsText}<SummaryView text={commentsText} />{:else}{locale === 'ru' ? 'Добавить комментарий' : 'Add a comment'}{/if}</button>{/if}
+				{:else if summaryMode}
 					<div class="settings-tabs"><button class="ghost" aria-pressed={summaryTab === 'prompt'} onclick={() => summaryTab = 'prompt'}>{locale === 'ru' ? 'Промпт' : 'Prompt'}</button><button class="ghost" aria-pressed={summaryTab === 'summary'} onclick={() => summaryTab = 'summary'}>{locale === 'ru' ? 'Саммари' : 'Summary'}</button></div>
 					{#if summaryTab === 'prompt'}<textarea class="summary-editor" aria-label={locale === 'ru' ? 'Промпт суммаризации' : 'Summary prompt'} bind:value={summaryPrompt} oninput={() => { try { localStorage.setItem('gigaam-summary-prompt', summaryPrompt); } catch { /* Keep current prompt. */ } }}></textarea>{:else}
 					
@@ -1232,12 +1268,13 @@
 						<small>{locale === 'ru' ? 'Проверьте факты' : 'Check the facts'}</small>
 						{#if summaryEditing}
 							<div class="summary-edit-workspace"><MarkdownEditor bind:value={summaryDraft} />
-							<div class="edit-actions"><button class="primary summary-save" disabled={summarySaving} onclick={async () => { summaryText = summaryDraft; await persistSummary(summaryFor,summaryText); summaryEditing = false; }}>{locale === 'ru' ? 'Сохранить' : 'Save'}</button><button class="ghost" onclick={() => summaryEditing = false}>{t.cancel}</button></div></div>
+							<div class="edit-actions"><button class="primary summary-save" disabled={summarySaving} onclick={async () => { const text = summaryDraft; if (await persistSummary(summaryFor,text)) { summaryText = text; summaryEditing = false; } }}>{locale === 'ru' ? 'Сохранить' : 'Save'}</button><button class="ghost" onclick={() => summaryEditing = false}>{t.cancel}</button></div></div>
 						{:else}<button class="summary-edit-target" title="Редактировать саммари" onclick={() => { summaryDraft = summaryText; summaryEditing = true; }}><SummaryView text={summaryText} /></button>{/if}
 					{:else if !summaryBusy}<p>{locale === 'ru' ? 'Нажмите «Суммаризовать», чтобы создать саммари.' : 'Press Summarize to create a summary.'}</p>{/if}
 					{/if}
 				{/if}
-				<div hidden={summaryMode}>
+				<div hidden={summaryMode || commentsMode}>
+					<div class="speaker-width-control"><label for="speaker-width">{locale === 'ru' ? 'Ширина колонки говорящего' : 'Speaker column width'}</label><input id="speaker-width" type="range" min="58" max="300" value={speakerWidth} oninput={(event) => setSpeakerWidth(Number(event.currentTarget.value))} /><span class="speaker-drag" role="separator" aria-label={locale === 'ru' ? 'Изменить ширину колонки' : 'Resize speaker column'} onpointerdown={startSpeakerResize}></span></div>
 				{#if recognitionStage || ['preparing', 'transcribing'].includes(selected.status)}<div class="recognition-status" role="status">{#if selected.total_chunks && selected.total_chunks > 0}<progress aria-label={locale === 'ru' ? 'Распознавание' : 'Recognition'} value={selected.completed_chunks} max={selected.total_chunks}></progress>{:else}<progress aria-label={locale === 'ru' ? 'Распознавание' : 'Recognition'}></progress>{/if}<span>{recognitionStage || statuses[locale][selected.status]}{#if selected.total_chunks} · {selected.completed_chunks} / {selected.total_chunks}{/if}</span></div>{/if}
 				{#if diarizationBusy}<div class="recognition-status" role="status"><progress aria-label={locale === 'ru' ? 'Диаризация' : 'Diarization'}></progress><span>{locale === 'ru' ? 'Определение говорящих…' : 'Identifying speakers…'}</span></div>{/if}
 				{#if browserMode && browserTracks.length > 1}<label>{locale === 'ru' ? 'Аудиодорожка' : 'Audio track'}<Dropdown variant="select" label={locale === 'ru' ? 'Дорожка' : 'Track'} value={browserTrackChoice} items={[{value:'mix',label:locale === 'ru' ? 'Все дорожки вместе' : 'All tracks mixed'}, ...[...browserTracks].sort((a,b) => Number(b.track === 'system') - Number(a.track === 'system')).map((track) => ({value:track.path,label:track.track === 'system' ? (locale === 'ru' ? 'Система' : 'System') : (locale === 'ru' ? 'Микрофон' : 'Microphone')}))]} onchange={(value) => void chooseBrowserTrack(value)} /></label>{/if}
@@ -1257,7 +1294,7 @@
 				{/if}
 				{#if !segments.length}{#if selected.status === 'completed'}<div class="empty-transcript"><p>{locale === 'ru' ? 'В записи не найдена речь: сегментов нет. Если аудио не пустое, нажмите «Повторить» для перезапуска распознавания.' : 'No speech found in this recording. If the audio is not empty, press Retry to re-run recognition.'}</p></div>{:else}<div class="processing"><span></span><p>{statuses[locale][selected.status]}</p></div>{/if}{/if}
 			</div></section>
-			<footer><div class="export">{#if !browserMode}<button class="mode-switch" class:active={summaryMode} role="switch" aria-checked={summaryMode} onclick={() => summaryMode = !summaryMode}><span>{locale === 'ru' ? 'Распознавание' : 'Transcription'}</span><i aria-hidden="true"></i><span>{locale === 'ru' ? 'Саммари' : 'Summary'}</span></button>{/if}<div class="tools">{#if summaryMode}<button class="primary" disabled={summaryBusy || !segments.length || recording} onclick={() => void summarizeLocal()}>{locale === 'ru' ? 'Суммаризовать' : 'Summarize'}</button>{:else if ['queued', 'failed', 'cancelled', 'interrupted', 'completed'].includes(selected.status)}{#if browserMode}<button class="primary" onclick={() => void action(selected.status === 'queued' ? 'start_transcription' : 'retry_transcription', selected.id)}>{t.start}</button>{:else}<Dropdown variant="primary" label={t.start}>{#snippet trigger()}{t.start} <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg>{/snippet}<button onclick={() => void action(selected.status === 'queued' ? 'start_transcription' : 'retry_transcription', selected.id)}>{t.start}</button><button onclick={() => void transcribeWithDiarization()}>{locale === 'ru' ? 'Распознать с диаризацией' : 'Transcribe with diarization'}</button></Dropdown>{/if}{/if}</div><Dropdown label={t.export}>{#snippet trigger()}{t.export} <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg>{/snippet}<button onclick={() => void exportResult()}>{locale === 'ru' ? 'В файл' : 'To file'}</button><button onclick={() => summaryMode ? void copyTranscriptText(summaryText) : void copyTranscript()}>{t.copy}</button></Dropdown></div><div class="danger">{#if summaryMode && summaryBusy && summaryTaskId === selected.id}<button disabled={summaryStopping} onclick={() => void stopSummary()}>{locale === 'ru' ? 'Стоп' : 'Stop'}</button>{:else if !summaryMode && ['preparing', 'transcribing'].includes(selected.status)}<button onclick={() => void action('cancel_transcription', selected.id)}>{locale === 'ru' ? 'Стоп' : 'Stop'}</button>{:else if summaryMode}<button disabled={summarySaving || !summaryText} onclick={() => { summaryText = ''; summaryEditing = false; void persistSummary(selected.id, ''); }}>{locale === 'ru' ? 'Очистить' : 'Clear'}</button>{:else if !['queued', 'preparing', 'transcribing'].includes(selected.status)}<button disabled={recording || busy || !segments.length} onclick={() => confirmClear = true}>{locale === 'ru' ? 'Очистить' : 'Clear'}</button>{/if}</div></footer>
+			<footer><div class="export">{#if !browserMode}<button class="ghost" aria-pressed={commentsMode} onclick={() => { commentsMode = !commentsMode; summaryMode = false; }}>{locale === 'ru' ? 'Комментарии' : 'Comments'}</button>{/if}{#if !browserMode}<button class="mode-switch" class:active={summaryMode} role="switch" aria-checked={summaryMode} onclick={() => { summaryMode = !summaryMode; commentsMode = false; }}><span>{locale === 'ru' ? 'Распознавание' : 'Transcription'}</span><i aria-hidden="true"></i><span>{locale === 'ru' ? 'Саммари' : 'Summary'}</span></button>{/if}<div class="tools">{#if commentsMode}{:else if summaryMode}<button class="primary" disabled={summaryBusy || !segments.length || recording} onclick={() => void summarizeLocal()}>{locale === 'ru' ? 'Суммаризовать' : 'Summarize'}</button>{:else if ['queued', 'failed', 'cancelled', 'interrupted', 'completed'].includes(selected.status)}{#if browserMode}<button class="primary" onclick={() => void action(selected.status === 'queued' ? 'start_transcription' : 'retry_transcription', selected.id)}>{t.start}</button>{:else}<Dropdown variant="primary" label={t.start}>{#snippet trigger()}{t.start} <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg>{/snippet}<button onclick={() => void action(selected.status === 'queued' ? 'start_transcription' : 'retry_transcription', selected.id)}>{t.start}</button><button onclick={() => void transcribeWithDiarization()}>{locale === 'ru' ? 'Распознать с диаризацией' : 'Transcribe with diarization'}</button></Dropdown>{/if}{/if}</div><Dropdown label={t.export}>{#snippet trigger()}{t.export} <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg>{/snippet}<button onclick={() => void exportResult()}>{locale === 'ru' ? 'В файл' : 'To file'}</button><button onclick={() => summaryMode ? void copyTranscriptText(summaryText) : void copyTranscript()}>{t.copy}</button></Dropdown></div><div class="danger">{#if summaryMode && summaryBusy && summaryTaskId === selected.id}<button disabled={summaryStopping} onclick={() => void stopSummary()}>{locale === 'ru' ? 'Стоп' : 'Stop'}</button>{:else if !summaryMode && ['preparing', 'transcribing'].includes(selected.status)}<button onclick={() => void action('cancel_transcription', selected.id)}>{locale === 'ru' ? 'Стоп' : 'Stop'}</button>{:else if summaryMode}<button disabled={summarySaving || !summaryText} onclick={() => { summaryText = ''; summaryEditing = false; void persistSummary(selected.id, ''); }}>{locale === 'ru' ? 'Очистить' : 'Clear'}</button>{:else if !['queued', 'preparing', 'transcribing'].includes(selected.status)}<button disabled={recording || busy || !segments.length} onclick={() => confirmClear = true}>{locale === 'ru' ? 'Очистить' : 'Clear'}</button>{/if}</div></footer>
 		{:else}
 			<div class="welcome"><div class="wave">∿</div><h1>{t.waiting}</h1><p>{t.empty}</p><button class="add-large" disabled={!model.installed && !browserMode} onclick={pickFiles}>＋ {t.add}</button></div>
 		{/if}
@@ -1322,6 +1359,10 @@
 	.search-row { display:flex; align-items:center; gap:6px; margin:0 2px 7px; }.search-row .search { flex:1; min-width:0; height:36px; box-sizing:border-box; margin:0; }.folder-add { flex:0 0 36px; width:36px; height:36px; display:flex; align-items:center; justify-content:center; padding:0; box-sizing:border-box; }
 	.item-meta { display:flex; justify-content:space-between; align-items:center; gap:8px; width:100%; }.item-meta span,.item-meta time { font-family:inherit; font-size:10px; font-weight:400; line-height:1.3; }
 	.speaker-meta { display:flex; flex-direction:column; align-items:flex-start; gap:4px; min-width:0; }
+	.speaker-width-control { display:flex; align-items:center; gap:8px; font-size:12px; opacity:.8; }
+	.speaker-width-control input { width:110px; }
+	.speaker-drag { width:12px; height:24px; cursor:col-resize; touch-action:none; border-left:2px solid currentColor; }
+	.segment { grid-template-columns:auto minmax(58px, min(var(--speaker-width), 35%)) minmax(0,1fr) !important; }
 	.speaker-meta .speaker-name { border:0; background:transparent; padding:0; text-align:left; font-family:inherit; font-size:13px; font-weight:600; line-height:1.3; color:inherit; overflow-wrap:anywhere; cursor:pointer; }
 	.speaker-meta input { width:100%; min-width:65px; max-width:120px; padding:4px; border:1px solid #cfd3ca; border-radius:6px; font:inherit; }
 	.speaker-actions { display:flex; gap:4px; }
