@@ -988,6 +988,23 @@ fn map_segment(row: &rusqlite::Row<'_>) -> rusqlite::Result<TranscriptSegment> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn legacy_summary_images_survive_reopen() {
+        let dir = std::env::temp_dir().join(format!("gigaam-summary-reopen-{}", crate::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.sqlite");
+        let original = "Текст\n![image](data:image/png;base64,AA==)\nконец";
+        {
+            let mut store = super::Store::open(&path).unwrap();
+            store.enqueue_batch(&[transcription("legacy-summary", TranscriptionStatus::Completed)]).unwrap();
+            store.save_summary("legacy-summary", original).unwrap();
+        }
+        {
+            let store = super::Store::open(&path).unwrap();
+            assert_eq!(store.load_summary("legacy-summary").unwrap(), original);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn renamed_speakers_survive_reopen_and_export() {
         use crate::export::{export, ExportFormat};
         let dir = std::env::temp_dir().join(format!("gigaam-speakers-{}", crate::new_id()));

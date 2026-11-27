@@ -3,6 +3,7 @@ pub mod domain;
 pub mod export;
 pub mod google_drive;
 pub mod drive_outbox;
+pub mod backup_blocks;
 pub mod finalization;
 pub mod live;
 pub mod model_manager;
