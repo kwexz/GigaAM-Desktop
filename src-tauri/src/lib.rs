@@ -11,6 +11,7 @@ pub mod finalization;
 pub mod live;
 pub mod model_manager;
 pub mod pipeline;
+mod stream_asr;
 pub mod queue;
 pub mod server;
 pub mod storage;
@@ -705,8 +706,11 @@ fn lock_store<'a>(
 #[tauri::command]
 fn enqueue_files(
     paths: Vec<String>,
+    use_v4: Option<bool>,
+    v4: tauri::State<'_, V4Models>,
     state: tauri::State<'_, Arc<Mutex<Store>>>,
 ) -> Result<Vec<Transcription>, String> {
+    let version = selected_ctc(use_v4, &v4)?.1;
     let mut queued = Vec::with_capacity(paths.len());
     for path in paths {
         let path = PathBuf::from(path);
@@ -736,7 +740,7 @@ fn enqueue_files(
             completed_ms: None,
             status: TranscriptionStatus::Queued,
             duration_seconds: None,
-            model_version: "v3_e2e_ctc.int8".into(),
+            model_version: version.into(),
             error: None,
             audio_path: Some(path.to_string_lossy().into_owned()),
             completed_chunks: 0,
@@ -812,58 +816,88 @@ fn start_transcription(
 fn start_worker(store: Arc<Mutex<Store>>, model_dir: PathBuf) -> WorkerHandle {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut processor = None;
+        let mut processor = DesktopFileProcessor {
+            model_dir,
+            loaded: None,
+            phrases: true,
+        };
         while receiver.recv().is_ok() {
-            if processor.is_none() {
-                processor = NativeFileProcessor::load(&model_dir).ok();
-            }
-            if processor.is_some() {
-                loop {
-                    let outcome = {
-                        let current = processor.as_mut().unwrap();
-                        catch_unwind(AssertUnwindSafe(|| process_next(&store, current, now_ms())))
-                    };
-                    match outcome {
-                        Ok(Ok(true)) => {}
-                        Ok(Ok(false)) | Ok(Err(_)) => break,
-                        Err(_) => {
-                            let mut store = store.lock().unwrap();
-                            let _ = store.recover_interrupted(now_ms());
-                            drop(store);
-                            processor = None;
-                            if let Ok(reloaded) = NativeFileProcessor::load(&model_dir) {
-                                processor = Some(reloaded);
-                            }
-                            if processor.is_some() {
-                                continue;
-                            }
-                            break;
-                        }
-                    }
-                }
-            } else {
-                let error = format!("Models are not installed in {}", model_dir.display());
-                loop {
-                    let job = store.lock().unwrap().claim_next(now_ms()).ok().flatten();
-                    let Some(job) = job else { break };
-                    let mut store = store.lock().unwrap();
-                    let _ = store.transition(
-                        &job.id,
-                        TranscriptionStatus::Transcribing,
-                        now_ms(),
-                        None,
-                    );
-                    if matches!(
-                        store.fail_if_not_cancelled(&job.id, &error, now_ms()),
-                        Ok(false)
-                    ) {
-                        let _ = store.acknowledge_cancel(&job.id, now_ms());
+            loop {
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    process_next(&store, &mut processor, now_ms())
+                }));
+                match outcome {
+                    Ok(Ok(true)) => {}
+                    Ok(Ok(false)) | Ok(Err(_)) => break,
+                    Err(_) => {
+                        let _ = store.lock().unwrap().recover_interrupted(now_ms());
+                        processor.loaded = None;
+                        break;
                     }
                 }
             }
         }
     });
     WorkerHandle(sender)
+}
+
+const V4_VERSION: &str = "v4_e2e_ctc.int8";
+
+struct V4Models(ModelManager);
+
+#[tauri::command]
+async fn download_stream_model(app: tauri::AppHandle) -> Result<(), String> {
+    static INSTALL: Mutex<()> = Mutex::new(());
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("models-stream");
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = INSTALL.try_lock().map_err(|_| "Streaming model download already active".to_owned())?;
+        model_manager::install_stream(&dir).map_err(|error| error.to_string())
+    }).await.map_err(|error| error.to_string())?
+}
+
+fn selected_ctc(use_v4: Option<bool>, v4: &V4Models) -> Result<(model_manager::CtcModel, &'static str), String> {
+    if use_v4 == Some(true) {
+        if !v4.0.status().installed {
+            return Err("GigaAM v4 is not installed".into());
+        }
+        Ok((model_manager::CtcModel::V4, V4_VERSION))
+    } else {
+        Ok((model_manager::CtcModel::V3, "v3_e2e_ctc.int8"))
+    }
+}
+
+struct DesktopFileProcessor {
+    model_dir: PathBuf,
+    loaded: Option<(bool, NativeFileProcessor)>,
+    phrases: bool,
+}
+
+impl queue::FileProcessor for DesktopFileProcessor {
+    fn set_phrase_recognition(&mut self, enabled: bool) {
+        self.phrases = enabled;
+    }
+
+    fn process(
+        &mut self,
+        job: &Transcription,
+        set_total: &mut dyn FnMut(usize) -> Result<(), String>,
+        emit: &mut dyn FnMut(domain::TranscriptSegment) -> Result<(), String>,
+        is_cancelled: &dyn Fn() -> Result<bool, String>,
+    ) -> Result<f64, String> {
+        let use_v4 = job.model_version == V4_VERSION;
+        if !self.loaded.as_ref().is_some_and(|(version, _)| *version == use_v4) {
+            self.loaded = None;
+            let processor = if use_v4 {
+                NativeFileProcessor::load_model(&self.model_dir.with_file_name("models-v4"), model_manager::CtcModel::V4, None)
+            } else {
+                NativeFileProcessor::load(&self.model_dir)
+            }.map_err(|error| error.to_string())?;
+            self.loaded = Some((use_v4, processor));
+        }
+        let (_, processor) = self.loaded.as_mut().unwrap();
+        queue::FileProcessor::set_phrase_recognition(processor, self.phrases);
+        queue::FileProcessor::process(processor, job, set_total, emit, is_cancelled)
+    }
 }
 
 #[tauri::command]
@@ -1242,7 +1276,25 @@ fn model_status(models: tauri::State<'_, ModelManager>) -> ModelStatus {
 }
 
 #[tauri::command]
-fn model_directory(models:tauri::State<'_,ModelManager>)->String{models.directory().to_string_lossy().into_owned()}
+fn v4_model_status(models: tauri::State<'_, V4Models>) -> ModelStatus {
+    models.0.status()
+}
+
+#[tauri::command]
+fn download_v4_model(models: tauri::State<'_, V4Models>) -> Result<(), String> {
+    models.0.start(None).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn cancel_v4_model_download(models: tauri::State<'_, V4Models>) {
+    models.0.cancel();
+}
+
+#[tauri::command]
+fn model_directory(models: tauri::State<'_, ModelManager>, v4: tauri::State<'_, V4Models>, use_v4: Option<bool>) -> String {
+    let manager = if use_v4 == Some(true) { &v4.0 } else { models.inner() };
+    manager.directory().to_string_lossy().into_owned()
+}
 
 #[tauri::command]
 fn load_summary_settings(state:tauri::State<'_,Arc<Mutex<Store>>>)->Result<Option<serde_json::Value>,String>{
@@ -1283,6 +1335,9 @@ fn cancel_model_download(models: tauri::State<'_, ModelManager>) {
 #[tauri::command]
 fn start_live(
     source: LiveSource,
+    use_v4: Option<bool>,
+    streaming: Option<bool>,
+    v4: tauri::State<'_, V4Models>,
     microphone: String,
     archive_format: Option<ArchiveFormat>,
     live_name: Option<String>,
@@ -1291,6 +1346,7 @@ fn start_live(
     live: tauri::State<'_, LiveState>,
     app: tauri::AppHandle,
 ) -> Result<LiveStatus, String> {
+    let (ctc, version) = selected_ctc(use_v4, &v4)?;
     let _lifecycle = live
         .lifecycle
         .try_lock()
@@ -1356,7 +1412,7 @@ fn start_live(
         completed_ms: None,
         status: TranscriptionStatus::Transcribing,
         duration_seconds: None,
-        model_version: "v3_e2e_ctc.int8".into(),
+        model_version: version.into(),
         error: None,
         audio_path: None,
         completed_chunks: 0,
@@ -1385,7 +1441,7 @@ fn start_live(
         .path()
         .app_data_dir()
         .map_err(|error| error.to_string())?
-        .join("models");
+        .join(if use_v4 == Some(true) { "models-v4" } else { "models" });
     let (stop_tx, stop_rx) = mpsc::channel();
     let live_id = transcription.id.clone();
     let live_error = live.error.clone();
@@ -1393,6 +1449,21 @@ fn start_live(
     let live_gen = live.generation.clone();
     let my_gen = live.generation.fetch_add(1, Ordering::Relaxed) + 1;
     let inference_thread = std::thread::spawn(move || {
+        let mut draft = if streaming == Some(true) {
+            let result = (|| -> anyhow::Result<_> {
+                let mut model = stream_asr::StreamAsr::load(&model_dir.with_file_name("models-stream"))?;
+                let mic = model.state(0)?;
+                let system = model.state(0)?;
+                Ok((model, mic, system))
+            })();
+            match result {
+                Ok(draft) => Some(draft),
+                Err(error) => {
+                    let _ = app.emit("live-stream-error", error.to_string());
+                    None
+                }
+            }
+        } else { None };
         let log = |message: &str| {
             if let Some(path) = log_path.as_ref() {
                 debug_log(path, message);
@@ -1416,7 +1487,7 @@ fn start_live(
         };
         log("model load begin");
         let load_started = std::time::Instant::now();
-        let Ok(mut processor) = NativeFileProcessor::load_live(&model_dir) else {
+        let Ok(mut processor) = NativeFileProcessor::load_model(&model_dir, ctc, Some(2)) else {
             *live_error.lock().unwrap() = Some("Live transcription model is unavailable".into());
             log("model load FAILED");
             return;
@@ -1435,6 +1506,7 @@ fn start_live(
         let mut mic_quiet = 0.0;
         let mut system_quiet = 0.0;
         let mut previous_fed = (0_usize, 0_usize);
+        let mut last_ctc_tick = std::time::Instant::now();
         let mut last_stats = std::time::Instant::now();
         loop {
             if live_gen.load(Ordering::Relaxed) != my_gen {
@@ -1506,11 +1578,31 @@ fn start_live(
                     *live_error.lock().unwrap() = Some(error.to_string());
                     return;
                 }
-            } else if fed == previous_fed {
-                std::thread::sleep(std::time::Duration::from_millis(250));
+            } else if fed == previous_fed && (draft.is_none() || last_ctc_tick.elapsed().as_millis() < 1000) {
+                std::thread::sleep(std::time::Duration::from_millis(if draft.is_some() { 80 } else { 250 }));
                 continue;
             }
             previous_fed = fed;
+            if let Some((model, mic, system)) = draft.as_mut() {
+                let result = model.advance(mic, &mic_scanner, stopping)
+                    .and_then(|mic_changed| model.advance(system, &system_scanner, stopping)
+                        .map(|system_changed| mic_changed || system_changed));
+                match result {
+                    Ok(true) => {
+                        let _ = app.emit("live-stream-draft", [&mic.text, &system.text]);
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        let _ = app.emit("live-stream-error", error.to_string());
+                        draft = None;
+                    }
+                }
+            }
+            if draft.is_some() && !stopping && last_ctc_tick.elapsed().as_millis() < 1000 {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                continue;
+            }
+            last_ctc_tick = std::time::Instant::now();
             let tick_started = std::time::Instant::now();
             let mut emitted_counts = (0_usize, 0_usize);
             for (scanner, track, emitted, quiet) in [
@@ -1577,7 +1669,7 @@ fn start_live(
             if stopping {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(1000));
+            std::thread::sleep(std::time::Duration::from_millis(if draft.is_some() { 80 } else { 1000 }));
         }
         log("inference loop exit");
     });
@@ -1948,6 +2040,7 @@ pub fn run() {
             app.manage(backup);
             app.manage(worker);
             app.manage(ModelManager::new(model_dir));
+            app.manage(V4Models(ModelManager::for_model(data_dir.join("models-v4"), model_manager::CtcModel::V4)));
             app.manage(LiveState::new());
             if let Some(path) = app
                 .path()
@@ -2018,6 +2111,10 @@ pub fn run() {
             stop_live,
             live_finalizing,
             model_status,
+            v4_model_status,
+            download_v4_model,
+            download_stream_model,
+            cancel_v4_model_download,
             model_directory,
             load_summary_settings,
             save_summary_settings,

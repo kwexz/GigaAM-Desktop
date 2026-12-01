@@ -495,7 +495,7 @@ describe('GigaAM page', () => {
 
 		const download = await screen.findByRole('button', { name: 'Загрузить' });
 		expect(screen.getByText('Требуется модель распознавания')).toBeInTheDocument();
-		await waitFor(() => expect(screen.getByText('217 MB')).toBeInTheDocument());
+		await waitFor(() => expect(screen.getByText('GigaAM v3 · 217 MiB')).toBeInTheDocument());
 		await fireEvent.click(download);
 		expect(invoke).toHaveBeenCalledWith('download_model');
 	});
