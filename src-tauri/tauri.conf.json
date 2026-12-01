@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "GigaAM Desktop",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "identifier": "ru.gigaam.desktop",
   "build": {
     "frontendDist": "../build",
@@ -13,9 +13,9 @@
     "windows": [
       {
         "title": "GigaAM Desktop",
-        "width": 960,
+        "width": 1200,
         "height": 640,
-        "minWidth": 1010,
+        "minWidth": 1200,
         "minHeight": 640,
         "resizable": true,
         "dragDropEnabled": true,

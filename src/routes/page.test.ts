@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Page from './+page.svelte';
 import * as browserStorage from '../lib/browser-storage';
@@ -22,6 +22,18 @@ vi.mock('@tauri-apps/api/webview', () => ({
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn().mockResolvedValue(() => {}) }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open, save }));
 vi.mock('@tauri-apps/plugin-opener', () => ({ revealItemInDir, openUrl }));
+vi.mock('@toast-ui/editor', () => ({ default: class {
+	input: HTMLTextAreaElement;
+	constructor({ el, initialValue }: { el: HTMLElement; initialValue: string }) {
+		this.input = document.createElement('textarea');
+		this.input.setAttribute('aria-label', 'Note editor');
+		this.input.value = initialValue;
+		el.append(this.input);
+	}
+	on(_event: string, listener: () => void) { this.input.addEventListener('input', listener); }
+	getMarkdown() { return this.input.value; }
+	destroy() { this.input.remove(); }
+} }));
 
 type Item = {
 	id: string;
@@ -62,13 +74,81 @@ function mockBackend(options: { installed?: boolean; items?: Item[] } = {}) {
 }
 
 describe('GigaAM page', () => {
+	beforeEach(() => {
+		vi.useFakeTimers({ shouldAdvanceTime: true });
+		localStorage.clear();
+		Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: {} });
+		mockBackend();
+	});
+	afterEach(() => { cleanup(); });
+	it('loads comments independently when switching recordings', async () => {
+		const other = { ...historyItem, id: 'tx-2', source_filename: 'other.wav' };
+		mockBackend({ items: [historyItem, other] });
+		const backend = invoke.getMockImplementation()!;
+		invoke.mockImplementation((command: string, ...args: unknown[]) => {
+			if (command === 'load_comments') return Promise.resolve((args[0] as { id: string }).id === 'tx-1' ? 'First note' : 'Second note');
+			return backend(command, ...args);
+		});
+		render(Page);
+		await fireEvent.click(await screen.findByText('meeting.wav'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Комментарии' }));
+		expect(await screen.findByRole('textbox', { name: 'Note editor' })).toHaveValue('First note');
+		await fireEvent.click(await screen.findByText('other.wav'));
+		expect(await screen.findByRole('textbox', { name: 'Note editor' })).toHaveValue('Second note');
+	});
+	it('autosaves the latest comment after a pause without leaving the editor', async () => {
+		mockBackend({ items: [historyItem] });
+		render(Page);
+		await fireEvent.click(await screen.findByText('meeting.wav'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Комментарии' }));
+		const editor = await screen.findByRole('textbox', { name: 'Note editor' });
+		await fireEvent.input(editor, { target: { value: 'First' } });
+		await fireEvent.input(editor, { target: { value: 'Latest' } });
+		await waitFor(() => expect(invoke).toHaveBeenCalledWith('save_comments', { id: historyItem.id, text: 'Latest' }), { timeout: 2000 });
+		expect(invoke).not.toHaveBeenCalledWith('save_comments', { id: historyItem.id, text: 'First' });
+		expect(screen.getByRole('textbox', { name: 'Note editor' })).toBe(editor);
+	});
+	it('persists the accessible speaker column width across remounts', async () => {
+		localStorage.removeItem('gigaam-speaker-width');
+		mockBackend({ items: [historyItem] });
+		const view = render(Page);
+		await fireEvent.click(await screen.findByText('meeting.wav'));
+		const range = await screen.findByRole('separator', { name: 'Изменить ширину колонки говорящего' });
+		await fireEvent.keyDown(range, { key: 'ArrowRight' });
+		expect(localStorage.getItem('gigaam-speaker-width')).toBe('130');
+		view.unmount();
+		render(Page);
+		await fireEvent.click(await screen.findByText('meeting.wav'));
+		expect(await screen.findByRole('separator', { name: 'Изменить ширину колонки говорящего' })).toHaveAttribute('aria-valuenow', '130');
+		localStorage.removeItem('gigaam-speaker-width');
+	});
+	it('keeps the window interactive while mixed audio is prepared', async () => {
+		mockBackend({ items: [{ ...historyItem, kind: 'live' }] });
+		const backend = invoke.getMockImplementation()!;
+		let finish!: (path: string) => void;
+		invoke.mockImplementation((command: string, ...args: unknown[]) => {
+			if (command === 'session_audio_files') return Promise.resolve(['mic.wav', 'system.wav']);
+			if (command === 'prepare_mixed_session_audio') return new Promise<string>((resolve) => { finish = resolve; });
+			return backend(command, ...args);
+		});
+		render(Page);
+		await fireEvent.click(await screen.findByText('meeting.wav'));
+		await waitFor(() => expect(invoke).toHaveBeenCalledWith('prepare_mixed_session_audio', { id: historyItem.id }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Комментарии' }));
+		expect(await screen.findByRole('textbox', { name: 'Note editor' })).toBeTruthy();
+		finish('mixed.wav');
+	});
 	it('Escape closes phrase editing without deselecting the recording', async () => {
 		mockBackend({ items: [historyItem] }); render(Page);
 		await fireEvent.click(await screen.findByText('meeting.wav'));
-		await fireEvent.click(await screen.findByRole('button', { name: 'Проверочный текст' }));
-		const editor = screen.getByRole('textbox', { name: '' });
+		await fireEvent.click(await screen.findByText('Проверочный текст'));
+		expect(screen.queryByRole('textbox', { name: 'Редактировать строку' })).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Редактировать строку' }));
+		const editor = screen.getByRole('textbox', { name: 'Редактировать строку' });
+		await fireEvent.input(editor, { target: { value: 'Отменённая правка' } });
 		await fireEvent.keyDown(editor, { key: 'Escape' });
-		expect(screen.getByRole('button', { name: 'Проверочный текст' })).toBeTruthy();
+		expect(screen.getByText('Проверочный текст')).toBeTruthy();
+		expect(invoke).not.toHaveBeenCalledWith('update_segment_group', expect.anything());
 		expect(screen.getByRole('button', { name: 'meeting.wav' })).toBeTruthy();
 	});
 	it('resumes a paused segment without seeking back to its start', async () => {
@@ -95,7 +175,7 @@ describe('GigaAM page', () => {
 		mockBackend({ items: [historyItem] });
 		render(Page);
 		await fireEvent.click(await screen.findByText('meeting.wav'));
-		const text = await screen.findByRole('button', { name: 'Проверочный текст' });
+		const text = await screen.findByText('Проверочный текст');
 		const audio = document.querySelector('audio')!;
 		Object.defineProperty(audio, 'currentTime', { value: 1.5, configurable: true });
 		await fireEvent.timeUpdate(audio);
@@ -154,8 +234,12 @@ describe('GigaAM page', () => {
 		] : backend(command, ...args));
 		render(Page);
 		await fireEvent.click(await screen.findByText('meeting.wav'));
-		await fireEvent.click(await screen.findByRole('button', { name: 'Начало фразы её окончание. Другая фраза.' }));
-		expect((document.querySelector('textarea') as HTMLTextAreaElement).value).toBe('Начало фразы её окончание. Другая фраза.');
+		await fireEvent.click(await screen.findByRole('button', { name: 'Редактировать строку' }));
+		const editor = screen.getByRole('textbox', { name: 'Редактировать строку' });
+		expect(editor).toHaveValue('Начало фразы её окончание. Другая фраза.');
+		await fireEvent.input(editor, { target: { value: 'Исправленная фраза.' } });
+		await fireEvent.blur(editor);
+		await screen.findByText('Исправленная фраза.');
 	});
 	it('does not show one recording’s summary duration on another recording', async () => {
 		const second = { ...historyItem, id: 'tx-2', source_filename: 'second.wav' };
@@ -166,7 +250,7 @@ describe('GigaAM page', () => {
 			return backend(command, ...args);
 		});
 		render(Page); await fireEvent.click(await screen.findByText('meeting.wav'));
-		await fireEvent.click(await screen.findByRole('switch'));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Саммари' }));
 		await fireEvent.click(await screen.findByRole('button', { name: 'Суммаризовать' }));
 		expect(await screen.findByText(/Время суммаризации/)).toBeTruthy();
 		await fireEvent.click(await screen.findByText('second.wav'));
@@ -177,13 +261,13 @@ describe('GigaAM page', () => {
 		mockBackend({ items: [historyItem] }); const backend = invoke.getMockImplementation()!;
 		invoke.mockImplementation(async (command: string, ...args: unknown[]) => command === 'summarize_ollama' ? 'Summary' : backend(command, ...args));
 		const first = render(Page); await fireEvent.click(await screen.findByText('meeting.wav'));
-		await fireEvent.click(await screen.findByRole('switch'));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Саммари' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Промпт' }));
 		await fireEvent.input(screen.getByLabelText('Промпт суммаризации'), { target: { value: 'Составь план' } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Суммаризовать' }));
 		await waitFor(() => expect(invoke).toHaveBeenCalledWith('summarize_ollama', expect.objectContaining({ prompt: 'Составь план' })));
 		first.unmount(); render(Page); await fireEvent.click(await screen.findByText('meeting.wav'));
-		await fireEvent.click(await screen.findByRole('switch')); await fireEvent.click(screen.getByRole('button', { name: 'Промпт' }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Саммари' })); await fireEvent.click(screen.getByRole('button', { name: 'Промпт' }));
 		expect((screen.getByLabelText('Промпт суммаризации') as HTMLTextAreaElement).value).toBe('Составь план');
 		localStorage.removeItem('gigaam-summary-prompt');
 	});
@@ -195,20 +279,24 @@ describe('GigaAM page', () => {
 			if (command === 'cancel_summary') { rejectSummary(new Error('cancelled')); return Promise.resolve(); }
 			return backend(command, ...args);
 		});
-		render(Page); await fireEvent.click(await screen.findByText('meeting.wav')); await fireEvent.click(await screen.findByRole('switch'));
+		render(Page); await fireEvent.click(await screen.findByText('meeting.wav')); await fireEvent.click(await screen.findByRole('button', { name: 'Саммари' }));
 		await fireEvent.click(await screen.findByRole('button', { name: 'Суммаризовать' }));
 		await fireEvent.click(await screen.findByRole('button', { name: 'Стоп' }));
 		expect(invoke).toHaveBeenCalledWith('cancel_summary', { id: historyItem.id });
 		await waitFor(() => expect(screen.queryByRole('button', { name: 'Стоп' })).toBeNull());
 	});
-	it('clears the current summary without clearing the transcript', async () => {
+	it('saves cleared summary on focus loss without closing the editor', async () => {
 		mockBackend({ items: [historyItem] }); const backend = invoke.getMockImplementation()!;
 		invoke.mockImplementation(async (command: string, ...args: unknown[]) => command === 'load_summary' ? 'Existing summary' : backend(command, ...args));
 		render(Page); await fireEvent.click(await screen.findByText('meeting.wav'));
-		await fireEvent.click(await screen.findByRole('switch')); await screen.findByText('Existing summary');
-		await fireEvent.click(screen.getByRole('button', { name: 'Очистить' }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Саммари' }));
+		const editor = await screen.findByRole('textbox', { name: 'Note editor' });
+		expect(editor).toHaveValue('Existing summary');
+		await fireEvent.input(editor, { target: { value: '' } });
+		await fireEvent.focusOut(editor);
 		await waitFor(() => expect(invoke).toHaveBeenCalledWith('save_summary', { id: historyItem.id, text: '' }));
 		expect(invoke).not.toHaveBeenCalledWith('clear_transcript', expect.anything());
+		expect(screen.getByRole('textbox', { name: 'Note editor' })).toBe(editor);
 	});
 	it('restores a saved Ollama model without replacing it when the list loads', async () => {
 		localStorage.setItem('gigaam-summary-settings', JSON.stringify({ source: 'ollama', endpoint: 'https://example.invalid/v1', model: '', ollama: 'custom:latest', gguf: '' }));
@@ -371,195 +459,34 @@ describe('GigaAM page', () => {
 		expect(screen.queryByText('late-model')).toBeNull();
 		expect(screen.getByLabelText('Модель API').textContent).toContain('saved-model');
 	});
-	it('shows both concurrent Drive branches without overwriting automatically', async () => {
-		vi.spyOn(window, 'confirm').mockReturnValue(true);
+	it('shows library backup progress next to the existing recording tree', async () => {
 		mockBackend({ items: [historyItem] });
 		const backend = invoke.getMockImplementation()!;
 		invoke.mockImplementation(async (command: string, ...args: unknown[]) => {
-			if (command === 'google_drive_tree') return { snapshots: await invoke('google_drive_snapshots'), branches: await invoke('google_drive_branches') };
 			if (command === 'google_drive_connected') return true;
-			if (command === 'google_drive_restore') return 'tx-1';
-			if (command === 'google_drive_snapshots') return [{ id: 'left-file', name: 'Left snapshot' }, { id: 'right-file', name: 'Right snapshot' }];
-			if (command === 'google_drive_branches') return [{ file_id: 'left-file', original_id: 'original', revision: 'left', concurrent: true }, { file_id: 'right-file', original_id: 'original', revision: 'right', concurrent: true }];
-			return backend(command, ...args);
-		});
-		render(Page);
-		await fireEvent.click(await screen.findByText('meeting.wav'));
-		await fireEvent.click(await screen.findByRole('button', { name: 'Google Drive' }));
-		expect(await screen.findAllByText('Конкурирующие версии — обе сохранены')).toHaveLength(2);
-		expect(screen.getAllByRole('button', { name: 'Восстановить эту версию отдельно' })).toHaveLength(2);
-		expect(invoke).not.toHaveBeenCalledWith('google_drive_restore', expect.anything());
-		await fireEvent.click(screen.getAllByRole('button', { name: 'Восстановить эту версию отдельно' })[0]);
-		await fireEvent.click(await screen.findByRole('button', { name: 'Опубликовать как решение конфликта' }));
-		expect(invoke).not.toHaveBeenCalledWith('google_drive_resolve', expect.anything());
-		await fireEvent.click(screen.getByRole('button', { name: /^Опубликовать$/ }));
-		await waitFor(() => expect(invoke).toHaveBeenCalledWith('google_drive_resolve', { id: 'tx-1', parents: ['left', 'right'] }));
-	});
-	it('does not keep stale Drive snapshots after a failed refresh', async () => {
-		mockBackend({ items: [historyItem] });
-		const backend = invoke.getMockImplementation()!;
-		let fail = false;
-		invoke.mockImplementation(async (command: string, ...args: unknown[]) => {
-			if (command === 'google_drive_tree') return { snapshots: await invoke('google_drive_snapshots'), branches: await invoke('google_drive_branches') };
-			if (command === 'google_drive_connected') return true;
-			if (command === 'google_drive_snapshots') { if (fail) throw new Error('discovery failed'); return [{ id: 'snapshot', name: 'old-backup.json' }]; }
-			if (command === 'google_drive_branches') return [];
-			return backend(command, ...args);
-		});
-		render(Page);
-		await fireEvent.click(await screen.findByRole('button', { name: 'Google Drive' }));
-		expect(await screen.findByText(/old-backup\.json/)).toBeTruthy();
-		fail = true;
-		await fireEvent.click(screen.getByRole('button', { name: 'Обновить' }));
-		await waitFor(() => expect(screen.queryByText(/old-backup\.json/)).toBeNull());
-		expect(screen.getAllByText(/discovery failed/).length).toBeGreaterThan(0);
-		expect(screen.queryByText('Резервных копий не найдено')).toBeNull();
-	});
-	it('queues selected local recordings through the durable Drive command', async () => {
-		mockBackend({ items: [historyItem] }); const backend = invoke.getMockImplementation()!;
-		invoke.mockImplementation(async (command: string, ...args: unknown[]) => {
-			if (command === 'google_drive_connected') return true;
-			if (command === 'google_drive_tree') return { snapshots: [], branches: [] };
-			if (command === 'google_drive_restored_ids' || command === 'google_drive_local_lineage') return {};
-			return backend(command, ...args);
-		});
-		render(Page); await fireEvent.click(await screen.findByText('meeting.wav')); await fireEvent.click(await screen.findByRole('button', { name: 'Google Drive' }));
-		await fireEvent.click(await screen.findByRole('checkbox', { name: /meeting\.wav/ }));
-		await fireEvent.click(screen.getByRole('button', { name: 'Отправить выбранное' }));
-		await waitFor(() => expect(invoke).toHaveBeenCalledWith('google_drive_upload', { id: 'tx-1' }));
-	});
-	it('shows empty remote folders from a validated snapshot organization', async () => {
-		mockBackend({ items: [historyItem] }); const backend = invoke.getMockImplementation()!;
-		invoke.mockImplementation(async (command: string, ...args: unknown[]) => {
-			if (command === 'google_drive_tree') return { snapshots: await invoke('google_drive_snapshots'), branches: await invoke('google_drive_branches') };
-			if (command === 'google_drive_connected') return true;
-			if (command === 'google_drive_snapshots') return [{ id: 'snapshot', name: 'backup.json' }];
-			if (command === 'google_drive_branches') return [{ file_id: 'snapshot', original_id: 'original', revision: 'r1', concurrent: false, name: 'audio', organization_recording_id: 'original', organization: [{ id: 'folder', kind: 'folder', parent_id: null, name: 'Empty folder', position: 0 }] }];
-			if (command === 'google_drive_restored_ids' || command === 'google_drive_local_lineage') return {};
-			return backend(command, ...args);
-		});
-		render(Page); await fireEvent.click(await screen.findByText('meeting.wav')); await fireEvent.click(await screen.findByRole('button', { name: 'Google Drive' }));
-		expect(await screen.findByText(/Empty folder/)).toBeTruthy();
-	});
-	it('keeps an empty nested folder visible alongside conflicting snapshots', async () => {
-		mockBackend({ items: [historyItem] }); const backend = invoke.getMockImplementation()!;
-		const organization = [
-			{ id: 'parent', kind: 'folder', parent_id: null, name: 'Parent', position: 0 },
-			{ id: 'empty', kind: 'folder', parent_id: 'parent', name: 'Empty nested', position: 0 }
-		];
-		invoke.mockImplementation(async (command: string, ...args: unknown[]) => {
-			if (command === 'google_drive_connected') return true;
-			if (command === 'google_drive_tree') return {
-				snapshots: [{ id: 'left', name: 'left.json' }, { id: 'right', name: 'right.json' }],
-				branches: ['left', 'right'].map((id) => ({ file_id: id, original_id: 'original', revision: id, concurrent: true, is_head: true, organization }))
+			if (command === 'library_backup_status') return {
+				automatic: true, running: true, last_success_ms: null, error: null,
+				progress: { operation: 'backup', current: 'imports/tx-1.wav', total: 5, done: 2, files: { 'imports/tx-1.wav': [2, 4] } }
 			};
-			if (command === 'google_drive_restored_ids' || command === 'google_drive_local_lineage') return {};
-			return backend(command, ...args);
-		});
-		render(Page); await fireEvent.click(await screen.findByRole('button', { name: 'Google Drive' }));
-		expect(await screen.findAllByText('Конкурирующие версии — обе сохранены')).toHaveLength(2);
-		expect(screen.getAllByText(/Parent \/ Empty nested/)).toHaveLength(2);
-		expect(invoke).not.toHaveBeenCalledWith('google_drive_restore', expect.anything());
-	});
-	it('opens Drive as a screen and returns to recordings', async () => {
-		mockBackend({ items: [historyItem] }); const backend = invoke.getMockImplementation()!;
-		invoke.mockImplementation(async (command: string, ...args: unknown[]) => {
-			if (command === 'google_drive_connected') return true;
-			if (command === 'google_drive_tree') return { snapshots: [], branches: [] };
-			if (command === 'google_drive_restored_ids' || command === 'google_drive_local_lineage') return {};
 			return backend(command, ...args);
 		});
 		render(Page);
-		await fireEvent.click(await screen.findByRole('button', { name: 'Google Drive' }));
-		expect(await screen.findByRole('region', { name: 'Google Drive backups' })).toBeTruthy();
-		expect(screen.queryByRole('dialog', { name: 'Google Drive backups' })).toBeNull();
-		await fireEvent.click(screen.getByRole('button', { name: /К записям/ }));
-		expect(screen.queryByRole('region', { name: 'Google Drive backups' })).toBeNull();
-		expect(await screen.findByText('meeting.wav')).toBeTruthy();
-	});
-	it('combines a local recording and its exact Drive revision in one row', async () => {
-		mockBackend({ items: [historyItem] }); const backend = invoke.getMockImplementation()!;
-		invoke.mockImplementation(async (command: string, ...args: unknown[]) => {
-			if (command === 'google_drive_connected') return true;
-			if (command === 'google_drive_tree') return { snapshots: [{ id: 'file-1', name: 'snapshot.json' }], branches: [{ file_id: 'file-1', original_id: 'original', revision: 'rev', concurrent: false }] };
-			if (command === 'google_drive_local_lineage') return { 'tx-1': { original_id: 'original', revision: 'rev' } };
-			if (command === 'google_drive_restored_ids') return {};
-			return backend(command, ...args);
-		});
-		render(Page); await fireEvent.click(await screen.findByText('meeting.wav')); await fireEvent.click(await screen.findByRole('button', { name: 'Google Drive' }));
-		expect(await screen.findByLabelText('Версия найдена в Drive, актуальность неизвестна')).toBeTruthy();
-		expect(screen.getByRole('checkbox', { name: /Выбрать снимок Drive: snapshot.json/ })).toBeTruthy();
-		expect(screen.queryByText(/snapshot.json · снимок Drive/)).toBeNull();
-	});
-	it('continues a bulk restore after a failure and skips successful copies on retry', async () => {
-		vi.spyOn(window, 'confirm').mockReturnValue(true);
-		mockBackend({ items: [historyItem] }); const backend = invoke.getMockImplementation()!; let fail = true;
-		invoke.mockImplementation(async (command: string, ...args: unknown[]) => {
-			if (command === 'google_drive_connected') return true;
-			if (command === 'google_drive_tree') return { snapshots: [{ id: 'one', name: 'one.json' }, { id: 'two', name: 'two.json' }], branches: [] };
-			if (command === 'google_drive_restored_ids' || command === 'google_drive_local_lineage') return {};
-			if (command === 'google_drive_restore') { const id = (args[0] as { fileId: string }).fileId; if (id === 'one' && fail) throw new Error('network'); return `local-${id}`; }
-			return backend(command, ...args);
-		});
-		render(Page); await fireEvent.click(await screen.findByRole('button', { name: 'Google Drive' }));
-		await fireEvent.click(await screen.findByRole('checkbox', { name: /one\.json/ }));
-		await fireEvent.click(screen.getByRole('checkbox', { name: /two\.json/ }));
-		await fireEvent.click(screen.getByRole('button', { name: 'Скачать выбранное' }));
-		await waitFor(() => expect(invoke).toHaveBeenCalledWith('google_drive_restore', { fileId: 'two' }));
-		expect(await screen.findByText(/Восстановлено: 1, ошибок: 1/)).toBeTruthy();
-		fail = false; await fireEvent.click(screen.getByRole('button', { name: 'Скачать выбранное' }));
-		await waitFor(() => expect(invoke.mock.calls.filter(([command, args]) => command === 'google_drive_restore' && args?.fileId === 'one')).toHaveLength(2));
-		expect(invoke.mock.calls.filter(([command, args]) => command === 'google_drive_restore' && args?.fileId === 'two')).toHaveLength(1);
-	});
-	it('restores a saved selection without letting an empty SQLite fallback overwrite it', async () => {
-		localStorage.setItem('gigaam-drive-selection', JSON.stringify(['tx-1']));
-		mockBackend({ items: [historyItem] }); const backend = invoke.getMockImplementation()!;
-		invoke.mockImplementation(async (command: string, ...args: unknown[]) => {
-			if (command === 'google_drive_selection') return { local: [], remote: [] };
-			if (command === 'google_drive_tree') return { snapshots: [], branches: [] };
-			if (command === 'google_drive_restored_ids' || command === 'google_drive_local_lineage') return {};
-			return backend(command, ...args);
-		});
-		render(Page);
-		await fireEvent.click(await screen.findByRole('button', { name: 'Google Drive' }));
-		expect((await screen.findByRole('checkbox', { name: /meeting\.wav/ }) as HTMLInputElement).checked).toBe(true);
-	});
-	it('does not report 100 percent while upload verification is incomplete', async () => {
-		mockBackend({ items: [historyItem] }); const backend = invoke.getMockImplementation()!;
-		invoke.mockImplementation(async (command: string, ...args: unknown[]) => {
-			if (command === 'google_drive_connected') return true;
-			if (command === 'google_drive_tree') return { snapshots: [], branches: [] };
-			if (command === 'google_drive_restored_ids' || command === 'google_drive_local_lineage') return {};
-			return backend(command, ...args);
-		});
-		render(Page); await fireEvent.click(await screen.findByRole('button', { name: 'Google Drive' }));
-		await fireEvent.click(await screen.findByRole('checkbox', { name: /meeting\.wav/ }));
-		await fireEvent.click(screen.getByRole('button', { name: 'Отправить выбранное' }));
-		await waitFor(() => expect(screen.queryByText(/100%/)).toBeNull());
-	});
-	it('rejects branch data from a different Drive listing', async () => {
-		mockBackend({ items: [historyItem] }); const backend = invoke.getMockImplementation()!;
-		invoke.mockImplementation(async (command: string, ...args: unknown[]) => {
-			if (command === 'google_drive_tree') return { snapshots: await invoke('google_drive_snapshots'), branches: await invoke('google_drive_branches') };
-			if (command === 'google_drive_connected') return true;
-			if (command === 'google_drive_snapshots') return [{ id: 'old', name: 'old.json' }];
-			if (command === 'google_drive_branches') return [{ file_id: 'new', original_id: 'id', revision: 'rev', concurrent: false }];
-			return backend(command, ...args);
-		});
-		render(Page); await fireEvent.click(await screen.findByRole('button', { name: 'Google Drive' }));
-		expect((await screen.findAllByText(/Список Drive изменился/)).length).toBeGreaterThan(0);
-		expect(screen.queryByText(/old\.json/)).toBeNull();
-	});
-	beforeEach(() => {
-		vi.useFakeTimers({ shouldAdvanceTime: true });
-		localStorage.clear();
-		// Desktop tests run with the Tauri IPC bridge present.
-		Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: {} });
-		mockBackend();
-	});
-
-	afterEach(() => {
-		cleanup();
+		const tree = await screen.findByRole('tree');
+		await fireEvent.click(screen.getByRole('button', { name: 'Google Drive' }));
+		const file = await screen.findByRole('progressbar', { name: 'meeting.wav · tx-1.wav' });
+		expect(tree).toContainElement(file);
+		expect(file).toHaveAttribute('value', '2');
+		expect(screen.getByRole('progressbar', { name: 'Общий прогресс' })).toHaveAttribute('max', '5');
+		expect(invoke).not.toHaveBeenCalledWith('google_drive_tree');
+		const driveTabs = within(screen.getByRole('group', { name: 'Google Drive' }));
+		await fireEvent.click(driveTabs.getByRole('button', { name: 'Настройки' }));
+		expect(screen.getByRole('button', { name: 'Сохранить сейчас' })).toBeVisible();
+		expect(screen.queryByRole('progressbar')).toBeNull();
+		await fireEvent.click(driveTabs.getByRole('button', { name: 'Прогресс' }));
+		expect(screen.queryByRole('button', { name: 'Сохранить сейчас' })).toBeNull();
+		expect(screen.getByRole('tree')).toBe(tree);
+		await fireEvent.click(screen.getByRole('button', { name: 'Google Drive' }));
+		expect(screen.getByRole('tree')).toBe(tree);
 	});
 
 	it('shows the first-run model download and invokes the downloader', async () => {
@@ -578,7 +505,7 @@ describe('GigaAM page', () => {
 		await screen.findByPlaceholderText('Поиск');
 
 		await fireEvent.click(screen.getByLabelText('Язык'));
-		await fireEvent.click(screen.getByRole('button', { name: '🇬🇧 English' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'EN English' }));
 		expect(screen.getByRole('tree', { name: 'Recordings and folders' })).toBeInTheDocument();
 		expect(screen.getByPlaceholderText('Search')).toBeInTheDocument();
 	});
@@ -726,8 +653,8 @@ describe('GigaAM page', () => {
 		expect(stop).toBeDisabled();
 		// A pending native acknowledgement must not freeze unrelated UI controls.
 		await fireEvent.click(screen.getByLabelText('Язык'));
-		await fireEvent.click(screen.getByRole('button', { name: '🇬🇧 English' }));
-		expect(screen.getByLabelText('Language').textContent).toContain('🇬🇧');
+		await fireEvent.click(screen.getByRole('button', { name: 'EN English' }));
+		expect(screen.getByLabelText('Language').textContent).toBe('EN');
 		resolveStop();
 	});
 });

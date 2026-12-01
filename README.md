@@ -23,7 +23,7 @@ Release assets include a Windows x64 installer and portable executable. A signed
 - Switch the application UI between Russian and English.
 - Generate summaries with a locally configured Ollama or GGUF backend, or an explicitly configured OpenAI-compatible API. Edit the prompt, use visual or Markdown editing, and stop generation. API summarization sends transcript text to the selected endpoint; stopping a request cannot guarantee a remote provider stops processing.
 - Organize recordings in folders by dragging, and stop file recognition without deleting the audio.
-- Optionally queue Google Drive snapshots and restore them as separate local copies. A discovered snapshot is not proof that subsequent local edits are synchronized.
+- Optionally back up the entire desktop library to Google Drive. The backup mirrors the library's file layout, skips verified unchanged files, and resumes large uploads after an interruption. See the [backup and restore guide](docs/GOOGLE_DRIVE_BACKUP.md).
 - Check for a newer stable GitHub release in the background at startup; the notification links to the release and does not install anything automatically. Offline use is unaffected.
 
 The repository also contains an **experimental browser mode** with local OPFS audio and IndexedDB metadata; device capture and remote recognition have additional limitations. See [current Web support](docs/WEB_CURRENT_SUPPORT.md).

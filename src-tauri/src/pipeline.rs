@@ -655,7 +655,7 @@ pub(crate) fn mix_mono_48k_to_raw(inputs: &[(PathBuf, f64)], output: &Path) -> R
             .collect::<std::io::Result<_>>()?;
         let offsets: Vec<usize> = converted
             .iter()
-            .map(|(_, offset)| (*offset).max(0.0) as usize * 48_000)
+            .map(|(_, offset)| ((*offset).max(0.0) * 48_000.0) as usize)
             .collect();
         let mut output = BufWriter::new(fs::File::create(output)?);
         let mut blocks = vec![vec![0.0_f32; 16_384]; readers.len()];
@@ -1802,6 +1802,24 @@ mod tests {
                 .all(|sample| (*sample - 10_000).abs() <= 2)
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_mix_preserves_fractional_track_offset() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!("gigaam-stream-offset-{}", crate::new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("track.wav");
+        write_mono_48k_wav(&vec![0.25; 4_800], &input).unwrap();
+        let output = dir.join("mixed.raw");
+        mix_mono_48k_to_raw(&[(input, 0.5)], &output).unwrap();
+        let mut bytes = Vec::new();
+        fs::File::open(&output).unwrap().read_to_end(&mut bytes).unwrap();
+        let samples: Vec<f32> = bytes.chunks_exact(4).map(|chunk| f32::from_ne_bytes(chunk.try_into().unwrap())).collect();
+        assert_eq!(samples.len(), 28_800);
+        assert!(samples[..24_000].iter().all(|sample| *sample == 0.0));
+        assert!(samples[24_000..].iter().all(|sample| (*sample - 0.25).abs() < 0.001));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
