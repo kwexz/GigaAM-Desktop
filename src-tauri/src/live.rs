@@ -51,7 +51,7 @@ impl ArchiveFormat {
     }
 }
 
-fn archive_timestamp(now_ms: i64) -> String {
+pub(crate) fn archive_timestamp(now_ms: i64) -> String {
     let seconds = now_ms.div_euclid(1000);
     let days = seconds.div_euclid(86_400);
     let seconds_of_day = seconds.rem_euclid(86_400);
@@ -70,6 +70,36 @@ fn archive_timestamp(now_ms: i64) -> String {
     let minute = seconds_of_day / 60 % 60;
     let second = seconds_of_day % 60;
     format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
+}
+
+pub(crate) fn is_mixed_archive(path: &std::path::Path) -> bool {
+    path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| {
+        stem.eq_ignore_ascii_case("mixed") || stem.starts_with("mixed-")
+    })
+}
+
+pub(crate) fn is_track_manifest(name: &str) -> bool {
+    name == "tracks.json" || (name.starts_with("tracks-") && name.ends_with(".json"))
+}
+
+pub(crate) fn read_track_manifest(directory: &std::path::Path) -> std::io::Result<String> {
+    let legacy = directory.join("tracks.json");
+    let mut manifests = fs::read_dir(directory)?.collect::<Result<Vec<_>, _>>()?;
+    manifests.sort_by_key(|entry| entry.file_name());
+    let path = manifests.into_iter().find(|entry| {
+        let name = entry.file_name();
+        name.to_str().is_some_and(|name| name != "tracks.json" && is_track_manifest(name))
+            && entry.path().is_file()
+    }).map_or(legacy, |entry| entry.path());
+    fs::read_to_string(path)
+}
+
+pub(crate) fn mixed_archive_stem<'a>(tracks: impl IntoIterator<Item = &'a std::path::Path>, started_ms: i64) -> String {
+    let timestamp = tracks.into_iter().filter_map(|path| {
+        let stem = path.file_stem()?.to_str()?;
+        stem.strip_prefix("microphone-").or_else(|| stem.strip_prefix("system-"))
+    }).min().map(str::to_owned).unwrap_or_else(|| archive_timestamp(started_ms));
+    format!("mixed-{timestamp}")
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -311,8 +341,8 @@ impl LiveCapture {
             }
         }
         if !tracks.is_empty() {
-            let manifest = self.directory.join("tracks.json");
-            let staged = self.directory.join("tracks.json.partial");
+            let manifest = self.directory.join(format!("tracks-{timestamp}.json"));
+            let staged = manifest.with_extension("json.partial");
             archive_guard.paths.push(staged.clone());
             fs::write(&staged, serde_json::to_string_pretty(&tracks)?)?;
             fs::OpenOptions::new()
@@ -322,7 +352,7 @@ impl LiveCapture {
             check_archive_cancel(Some(&self.finalization_cancel))?;
             // A pre-existing manifest may describe recovery material. Do not
             // replace it silently during retry/finalization.
-            if manifest.exists() {
+            if manifest.exists() || self.directory.join("tracks.json").exists() {
                 anyhow::bail!("Track manifest already exists; recovery material retained");
             }
             fs::rename(&staged, &manifest)?;
@@ -769,7 +799,7 @@ pub mod platform {
         let raw = capture.microphone_path.clone();
         let archive = capture.finish().unwrap();
         assert_eq!(archive.len(), 2);
-        let manifest: serde_json::Value = serde_json::from_slice(&fs::read(directory.join("tracks.json")).unwrap()).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&read_track_manifest(&directory).unwrap()).unwrap();
         let mic = manifest.as_array().unwrap().iter().find(|entry| entry["file"].as_str().unwrap().starts_with("microphone")).unwrap();
         let system = manifest.as_array().unwrap().iter().find(|entry| entry["file"].as_str().unwrap().starts_with("system")).unwrap();
         assert!((system["offset_seconds"].as_f64().unwrap() - mic["offset_seconds"].as_f64().unwrap() - 0.5).abs() < 0.001);

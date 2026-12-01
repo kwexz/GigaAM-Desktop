@@ -2,8 +2,11 @@ pub mod capture_recovery;
 pub mod domain;
 pub mod export;
 pub mod google_drive;
+#[cfg(test)]
 pub mod drive_outbox;
 pub mod backup_blocks;
+mod backup_files;
+mod note_images;
 pub mod finalization;
 pub mod live;
 pub mod model_manager;
@@ -88,8 +91,8 @@ async fn installed_summary_model(app:tauri::AppHandle)->Result<Option<String>,St
 
 #[tauri::command]
 async fn summarize_gguf(id:String,model_path:String,prompt:String,app:tauri::AppHandle,state:tauri::State<'_,Arc<Mutex<Store>>>)->Result<String,String>{
-    let text=lock_store(&state)?.segments(&id).map_err(|_|"Расшифровка недоступна")?.into_iter().map(|s|s.text).collect::<Vec<_>>().join("\n");
     let root=app.path().app_data_dir().map_err(|_|"App data unavailable")?;
+    let text=lock_store(&state)?.segments(&id).map_err(|_|"Расшифровка недоступна")?.into_iter().map(|s|s.text).collect::<Vec<_>>().join("\n");
     let (cancel, _rx)=begin_summary(&id)?;
     let result=tauri::async_runtime::spawn_blocking(move||gguf_runtime::summarize_cancellable(&root,std::path::Path::new(&model_path),&text,&prompt,&cancel)).await.map_err(|_|"GGUF task failed".to_owned());
     end_summary(); result?
@@ -119,15 +122,39 @@ async fn list_summary_api_models(endpoint:String,key:String)->Result<Vec<String>
 }
 
 #[tauri::command]
-fn load_summary(id:String,state:tauri::State<'_,Arc<Mutex<Store>>>)->Result<String,String>{lock_store(&state)?.load_summary(&id).map_err(|e|e.to_string())}
+fn load_summary(id: String, app: tauri::AppHandle, state: tauri::State<'_, Arc<Mutex<Store>>>) -> Result<String, String> {
+    let text = lock_store(&state)?.load_summary(&id).map_err(|e| e.to_string())?;
+    load_note_images(&app, &text)
+}
 #[tauri::command]
-fn save_summary(id:String,text:String,state:tauri::State<'_,Arc<Mutex<Store>>>)->Result<(),String>{lock_store(&state)?.save_summary(&id,&text).map_err(|e|e.to_string())}
+fn save_summary(id: String, text: String, app: tauri::AppHandle, state: tauri::State<'_, Arc<Mutex<Store>>>) -> Result<(), String> {
+    let text = save_note_images(&app, &text)?;
+    lock_store(&state)?.save_summary(&id, &text).map_err(|e| e.to_string())
+}
 #[tauri::command]
-fn load_comments(id:String,state:tauri::State<'_,Arc<Mutex<Store>>>)->Result<String,String>{lock_store(&state)?.load_comments(&id).map_err(|e|e.to_string())}
+fn load_comments(id: String, app: tauri::AppHandle, state: tauri::State<'_, Arc<Mutex<Store>>>) -> Result<String, String> {
+    let text = lock_store(&state)?.load_comments(&id).map_err(|e| e.to_string())?;
+    load_note_images(&app, &text)
+}
 #[tauri::command]
-fn save_comments(id:String,text:String,state:tauri::State<'_,Arc<Mutex<Store>>>)->Result<(),String>{lock_store(&state)?.save_comments(&id,&text).map_err(|e|e.to_string())}
+fn save_comments(id: String, text: String, app: tauri::AppHandle, state: tauri::State<'_, Arc<Mutex<Store>>>) -> Result<(), String> {
+    let text = save_note_images(&app, &text)?;
+    lock_store(&state)?.save_comments(&id, &text).map_err(|e| e.to_string())
+}
 #[tauri::command]
-fn save_summary_export(id:String,path:String,state:tauri::State<'_,Arc<Mutex<Store>>>)->Result<(),String>{let text=lock_store(&state)?.load_summary(&id).map_err(|e|e.to_string())?;std::fs::write(path,text).map_err(|e|e.to_string())}
+fn save_summary_export(id: String, path: String, app: tauri::AppHandle, state: tauri::State<'_, Arc<Mutex<Store>>>) -> Result<(), String> {
+    std::fs::write(path, load_summary(id, app, state)?).map_err(|e| e.to_string())
+}
+
+fn save_note_images(app: &tauri::AppHandle, text: &str) -> Result<String, String> {
+    let root = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    note_images::externalize(&root, text).map_err(|e| e.to_string())
+}
+
+fn load_note_images(app: &tauri::AppHandle, text: &str) -> Result<String, String> {
+    let root = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    note_images::hydrate(&root, text).map_err(|e| e.to_string())
+}
 
 #[tauri::command]
 async fn summarize_ollama(id:String,model:Option<String>,prompt:String,state:tauri::State<'_,Arc<Mutex<Store>>>)->Result<String,String>{
@@ -145,11 +172,10 @@ async fn list_summary_models()->Result<Vec<String>,String>{
 
 #[tauri::command]
 async fn google_drive_connect(app: tauri::AppHandle) -> Result<(),String> {
-    let root=app.path().app_data_dir().map_err(|_|"App data unavailable")?;
     tauri::async_runtime::spawn_blocking(move || { google_drive::connect(|url| {
         use tauri_plugin_opener::OpenerExt;
         app.opener().open_url(url, None::<String>).map_err(|_| "Could not open system browser".into())
-    })?; drive_outbox::resume(&root) }).await.map_err(|_| "Google connection task failed")?
+    }) }).await.map_err(|_| "Google connection task failed")?
 }
 #[tauri::command]
 async fn google_drive_disconnect() -> Result<(),String> {
@@ -158,169 +184,402 @@ async fn google_drive_disconnect() -> Result<(),String> {
 #[tauri::command]
 fn google_drive_connected() -> bool { google_drive::connected() }
 
-#[tauri::command]
-async fn google_drive_queue_status(app:tauri::AppHandle)->Result<drive_outbox::QueueStatus,String>{
-    let path=app.path().app_data_dir().map_err(|_|"App data unavailable")?.join("drive-outbox.sqlite");
-    tauri::async_runtime::spawn_blocking(move||drive_outbox::Outbox::open(&path).and_then(|queue|queue.status()).map_err(|_|"Drive queue status unavailable".into())).await.map_err(|_|"Drive status worker failed")?
+#[derive(Default, Clone, serde::Serialize)]
+struct LibraryBackupStatus {
+    pending_backup: bool,
+    progress: LibraryProgress,
+    prepared_restore: Option<String>,
+    automatic: bool,
+    running: bool,
+    last_success_ms: Option<i64>,
+    error: Option<String>,
 }
 
-#[tauri::command]
-async fn google_drive_prepare_folder() -> Result<String,String> {
-    tauri::async_runtime::spawn_blocking(google_drive::ensure_folder).await.map_err(|_| "Google folder task failed")?
+#[derive(Default, Clone, serde::Serialize)]
+struct LibraryProgress {
+    operation: &'static str,
+    current: String,
+    total: u64,
+    done: u64,
+    files: std::collections::BTreeMap<String, (u64, u64)>,
 }
 
-#[tauri::command]
-async fn google_drive_upload(id: String, app: tauri::AppHandle, state: tauri::State<'_, Arc<Mutex<Store>>>) -> Result<(),String> {
-    // Prepare the same timeline-aligned mix used by Desktop playback.
-    if lock_store(&state)?.get(&id).map_err(|e|e.to_string())?.is_some_and(|record|matches!(record.kind,TranscriptionKind::Live)) {
-        let mix_id = id.clone();
-        let mix_app = app.clone();
-        tauri::async_runtime::spawn_blocking(move || mixed_session_audio(mix_id, mix_app)).await.map_err(|_| "Audio preparation task failed")??;
-    }
-    queue_drive_snapshot(id,None,app,state).await
-}
-
-#[tauri::command]
-async fn google_drive_resolve(id:String,parents:Vec<String>,app:tauri::AppHandle,state:tauri::State<'_,Arc<Mutex<Store>>>)->Result<(),String>{
-    if parents.len()<2||parents.len()>32{return Err("Select two or more conflicting revisions".into());}
-    queue_drive_snapshot(id,Some(parents),app,state).await
-}
-
-async fn queue_drive_snapshot(id:String,merge_parents:Option<Vec<String>>,app:tauri::AppHandle,state:tauri::State<'_,Arc<Mutex<Store>>>)->Result<(),String>{
-    if id.is_empty() || id.contains(['/', '\\']) || id.contains("..") { return Err("Invalid recording ID".into()); }
-    let (record, segments, organization) = {
-        let store = lock_store(&state)?;
-        (store.get(&id).map_err(|e|e.to_string())?.ok_or("Recording not found")?, store.segments(&id).map_err(|e|e.to_string())?, store.load_organization().map_err(|e|e.to_string())?)
-    };
-    if matches!(record.status, TranscriptionStatus::Transcribing | TranscriptionStatus::Preparing) { return Err("Wait until recording/recognition completes".into()); }
-    let root = app.path().app_data_dir().map_err(|_|"App data unavailable")?;
-    tauri::async_runtime::spawn_blocking(move || -> Result<(),String> {
-        let mut paths=Vec::new();
-        if let Ok(entries)=std::fs::read_dir(root.join("live").join(&id)) {
-            for entry in entries.flatten(){let path=entry.path();if matches!(path.extension().and_then(|s|s.to_str()),Some("ogg"|"wav"|"flac"|"mp3"|"webm"|"m4a")){paths.push(path);}}
-        }
-        paths.sort();
-        if paths.is_empty(){let path=PathBuf::from(record.audio_path.as_ref().unwrap_or(&record.source_path));if path.is_file(){paths.push(path);}}
-        let offsets=std::fs::read(root.join("live").join(&id).join("tracks.json")).ok().and_then(|bytes|serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-        let mut manifest=serde_json::json!({"version":1,"recording":record,"segments":segments,"tracks":offsets,"organization":organization});
-        if let Some(parents)=merge_parents{
-            let lineage=drive_outbox::snapshot_lineage(&root,&id)?.ok_or("Restore a conflict version before resolving")?;
-            let branches=google_drive::discover_branches()?;
-            google_drive::validate_merge_selection(&lineage.original_id,&parents,&branches)?;
-            manifest["merge_parents"]=serde_json::to_value(parents).map_err(|_|"Merge parents invalid")?;
-        }
-        drive_outbox::enqueue_recording(&root,&id,manifest,&paths)
-    }).await.map_err(|_|"Drive backup worker failed")?
-}
-
-#[tauri::command]
-async fn google_drive_snapshots() -> Result<Vec<google_drive::RemoteFile>,String> {
-    tauri::async_runtime::spawn_blocking(google_drive::list_snapshots).await.map_err(|_|"Drive discovery worker failed")?
-}
-
-#[tauri::command]
-async fn google_drive_branches()->Result<Vec<google_drive::SnapshotBranch>,String>{
-    tauri::async_runtime::spawn_blocking(google_drive::discover_branches).await.map_err(|_|"Drive branch discovery failed")?
-}
-
-#[tauri::command]
-async fn google_drive_tree()->Result<google_drive::SnapshotTree,String>{
-    tauri::async_runtime::spawn_blocking(google_drive::discover_snapshot_tree).await.map_err(|_|"Drive tree discovery failed")?
-}
-
-#[tauri::command]
-fn google_drive_selection(state:tauri::State<'_,Arc<Mutex<Store>>>)->Result<serde_json::Value,String>{
-    let value=lock_store(&state)?.drive_selection().map_err(|_|"Drive selection unavailable")?;
-    serde_json::from_str(&value).map_err(|_|"Drive selection invalid".into())
-}
-
-#[tauri::command]
-fn google_drive_save_selection(local:Vec<String>,remote:Vec<String>,state:tauri::State<'_,Arc<Mutex<Store>>>)->Result<(),String>{
-    if local.len()>10000||remote.len()>10000||local.iter().chain(remote.iter()).any(|id|id.is_empty()||id.len()>512){return Err("Invalid Drive selection".into());}
-    let value=serde_json::json!({"local":local,"remote":remote}).to_string();
-    lock_store(&state)?.save_drive_selection(&value).map_err(|_|"Could not save Drive selection".into())
-}
-
-#[tauri::command]
-async fn google_drive_trash_snapshot(file_id:String)->Result<(),String>{
-    tauri::async_runtime::spawn_blocking(move||google_drive::trash_snapshot(&file_id)).await.map_err(|_|"Drive trash worker failed")?
-}
-
-#[tauri::command]
-fn google_drive_restored_ids(file_ids:Vec<String>,state:tauri::State<'_,Arc<Mutex<Store>>>)->Result<std::collections::HashMap<String,String>,String>{
-    if file_ids.len()>10000{return Err("Too many snapshots".into());}
-    let store=lock_store(&state)?;let mut result=std::collections::HashMap::new();
-    for file_id in file_ids{if let Some(local_id)=store.restored_snapshot(&file_id).map_err(|_|"Restore lookup failed")?{result.insert(file_id,local_id);}}
-    Ok(result)
-}
-
-#[tauri::command]
-async fn google_drive_local_lineage(ids:Vec<String>,app:tauri::AppHandle)->Result<std::collections::HashMap<String,serde_json::Value>,String>{
-    if ids.len()>10000{return Err("Too many recordings".into());}
-    let root=app.path().app_data_dir().map_err(|_|"App data unavailable")?;
-    tauri::async_runtime::spawn_blocking(move||{
-        let mut result=std::collections::HashMap::new();
-        for id in ids{if let Some(lineage)=drive_outbox::snapshot_lineage(&root,&id)?{result.insert(id,serde_json::json!({"original_id":lineage.original_id,"revision":lineage.revision}));}}
-        Ok(result)
-    }).await.map_err(|_|"Lineage lookup failed")?
-}
-
-#[tauri::command]
-async fn google_drive_restore(file_id:String, app:tauri::AppHandle, state:tauri::State<'_,Arc<Mutex<Store>>>) -> Result<String,String> {
-    let store=state.inner().clone();
-    let root=app.path().app_data_dir().map_err(|_|"App data unavailable")?;
-    tauri::async_runtime::spawn_blocking(move || -> Result<String,String> {
-        if let Some(id)=store.lock().map_err(|_|"Store unavailable")?.restored_snapshot(&file_id).map_err(|_|"Restore lookup failed")? {return Ok(id);}
-        // Always restore as a separate stable local copy; never overwrite edits.
-        let id=new_id(); let directory=root.join("live").join(&id);
-        std::fs::create_dir_all(&directory).map_err(|_|"Restore directory unavailable")?;
-        let manifest=directory.join("manifest.json");
-        google_drive::download_file(&file_id,&manifest,8*1024*1024)?;
-        let mut value:serde_json::Value=serde_json::from_slice(&std::fs::read(&manifest).map_err(|_|"Manifest unavailable")?).map_err(|_|"Invalid backup manifest")?;
-        let mappings=drive_outbox::local_folder_mappings(&root)?;
-        value["local_folder_mappings"]=serde_json::to_value(mappings).map_err(|_|"Folder mapping serialization failed")?;
-        google_drive::validate_manifest(&value)?;
-        if value["version"]!=1{return Err("Unsupported backup version".into());}
-        let mut recording:Transcription=serde_json::from_value(value["recording"].clone()).map_err(|_|"Invalid recording metadata")?;
-        let segments:Vec<TranscriptSegment>=serde_json::from_value(value["segments"].clone()).map_err(|_|"Invalid transcript")?;
-        let audio=value["audio"].as_array().ok_or("Backup audio missing")?;
-        if audio.is_empty()||audio.len()>8{return Err("Invalid backup track count".into());}
-        let mut paths=Vec::new();
-        for (index,track) in audio.iter().enumerate(){
-            let name=track["original_filename"].as_str().ok_or("Track filename missing")?;
-            if name.contains(['/', '\\'])||name.contains("..")||name.len()>240{return Err("Unsafe backup filename".into());}
-            let extension=Path::new(name).extension().and_then(|s|s.to_str()).ok_or("Track extension missing")?;
-            if !["ogg","wav","flac","mp3","webm","m4a"].contains(&extension){return Err("Unsupported backup audio".into());}
-            let path=directory.join(format!("restored-{index}.{extension}"));
-             google_drive::download_file_with_progress(track["file_id"].as_str().ok_or("Track ID missing")?,&path,512*1024*1024,|downloaded,total|{let _=app.emit("drive-download-progress",serde_json::json!({"snapshot":file_id,"track":index,"tracks":audio.len(),"downloaded":downloaded,"total":total,"phase":"downloading"}));})?;
-            use sha2::{Digest,Sha256};use std::io::Read;
-            let expected=track["sha256"].as_str().ok_or("Legacy backup has no integrity hash; cannot safely restore")?;
-            let mut file=std::fs::File::open(&path).map_err(|_|"Downloaded audio unavailable")?;let mut hash=Sha256::new();let mut buffer=[0u8;65536];let mut size=0u64;
-            loop{let n=file.read(&mut buffer).map_err(|_|"Restore checksum failed")?;if n==0{break;}size+=n as u64;hash.update(&buffer[..n]);}
-             let integrity_ok=track["bytes"].as_u64()==Some(size)&&format!("{:x}",hash.finalize())==expected;
-             let _=app.emit("drive-download-progress",serde_json::json!({"snapshot":file_id,"track":index,"tracks":audio.len(),"downloaded":size,"total":size,"phase":"verifying"}));
-             if !integrity_ok{return Err("Restored audio integrity mismatch".into());}
-             let _=app.emit("drive-download-progress",serde_json::json!({"snapshot":file_id,"track":index,"tracks":audio.len(),"downloaded":size,"total":size,"phase":"verified"}));
-            paths.push(path);
-        }
-        if let Some(tracks)=value["tracks"].as_array(){
-            let mut restored=Vec::new();
-            for track in tracks {
-                let name=track["file"].as_str().ok_or("Invalid track offset filename")?;
-                let offset=track["offset_seconds"].as_f64().ok_or("Invalid track offset")?;
-                if !offset.is_finite()||offset<0.0{return Err("Invalid track offset".into());}
-                let index=audio.iter().position(|item|item["original_filename"].as_str()==Some(name)).ok_or("Offset references missing track")?;
-                restored.push(serde_json::json!({"file":paths[index].file_name().and_then(|s|s.to_str()),"offset_seconds":offset}));
+fn library_progress(state: &LibraryBackupState, path: &str, done: u64, total: u64) {
+    if let Ok(mut status) = state.lock() {
+        let progress = &mut status.progress;
+        if path.is_empty() {
+            progress.total = total;
+        } else {
+            // Initial inventory entries don't mark a file as active.
+            if done != backup_blocks::INVENTORY_ONLY {
+                progress.current = path.into();
             }
-            std::fs::write(directory.join("tracks.json"),serde_json::to_vec(&restored).map_err(|_|"Offset serialization failed")?).map_err(|_|"Offset restore failed")?;
+            let done = if done == backup_blocks::INVENTORY_ONLY { 0 } else { done };
+            let previous = progress.files.insert(path.into(), (done, total));
+            progress.done += done.saturating_sub(previous.map_or(0, |entry| entry.0));
         }
-        recording.id=id.clone();recording.source_filename=format!("{} (Drive)",recording.source_filename);
-        recording.source_path=paths[0].to_string_lossy().into();recording.audio_path=Some(recording.source_path.clone());
-        recording.status=TranscriptionStatus::Completed;recording.queue_visible=false;
-        let mut store=store.lock().map_err(|_|"Store unavailable")?;
-        let segments:Vec<_>=segments.into_iter().enumerate().map(|(index,mut segment)|{segment.transcription_id=id.clone();segment.id=format!("{id}:{index}");segment.index=index;segment}).collect();
-        store.restore_snapshot_organized(&file_id,&recording,&segments,&value).map_err(|_|"Could not atomically restore recording".into())
-    }).await.map_err(|_|"Drive restore worker failed")?
+    }
+}
+
+type LibraryBackupState = Arc<Mutex<LibraryBackupStatus>>;
+
+#[tauri::command]
+fn library_backup_status(app: tauri::AppHandle, state: tauri::State<'_, LibraryBackupState>) -> Result<LibraryBackupStatus, String> {
+    let mut status = state.lock().map_err(|_| "Backup status unavailable")?.clone();
+    status.pending_backup = app.path().app_data_dir().is_ok_and(|root| pending_library_manifest(&root).is_file());
+    Ok(status)
+}
+
+#[tauri::command]
+async fn library_backup_save_now(app: tauri::AppHandle, state: tauri::State<'_, LibraryBackupState>) -> Result<(), String> {
+    let root = app.path().app_data_dir().map_err(|error| error.to_string())?;
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || run_library_backup(&root, &state, false))
+        .await.map_err(|_| "Library backup task failed")?
+}
+
+#[tauri::command]
+async fn library_backup_prepare_restore(app: tauri::AppHandle, state: tauri::State<'_, LibraryBackupState>) -> Result<String, String> {
+    let root = app.path().app_data_dir().map_err(|error| error.to_string())?;
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _operation = LibraryBackupOperation::begin(&state)?;
+        state.lock().map_err(|_| "Backup status unavailable")?.progress.operation = "restore";
+        let cache = root.join("library-backup");
+        let parent = cache.join("restores");
+        std::fs::create_dir_all(&parent).map_err(|error| error.to_string())?;
+        let id = new_id();
+        let staging = parent.join(&id);
+        if let Err(error) = google_drive::restore_current_library(
+            &cache.join("blocks"), &staging, Some(&root),
+            &mut |path, done, total| library_progress(&state, path, done, total),
+        ) {
+            let error = error.to_string();
+            state.lock().map_err(|_| "Backup status unavailable")?.error = Some(error.clone());
+            return Err(error);
+        }
+        state.lock().map_err(|_| "Backup status unavailable")?.prepared_restore = Some(id.clone());
+        Ok(id)
+    }).await.map_err(|_| "Library restore task failed")?
+}
+
+#[tauri::command]
+fn library_backup_apply_restore(app: tauri::AppHandle, state: tauri::State<'_, LibraryBackupState>, store: tauri::State<'_, Arc<Mutex<Store>>>, id: String) -> Result<(), String> {
+    let operation = LibraryBackupOperation::begin(state.inner())?;
+    let root = app.path().app_data_dir().map_err(|error| error.to_string())?;
+    if state.lock().map_err(|_| "Backup status unavailable")?.prepared_restore.as_deref() != Some(&id) {
+        return Err("Restore has not been prepared".into());
+    }
+    if lock_store(&store)?.has_active().map_err(|error| error.to_string())? {
+        return Err("Wait for recording and recognition to finish".into());
+    }
+    let cache = root.join("library-backup");
+    let temporary = cache.join(format!("{id}.pending"));
+    std::fs::write(&temporary, &id).and_then(|()| std::fs::rename(&temporary, cache.join("pending-restore")))
+        .map_err(|error| error.to_string())?;
+    std::mem::forget(operation);
+    app.restart();
+}
+
+// Resume a confirmed switch before any worker opens the library. An existing
+// rollback directory records which original entries have already been moved.
+fn apply_pending_library_restore(root: &std::path::Path) -> anyhow::Result<()> {
+    let cache = root.join("library-backup");
+    let pending = cache.join("pending-restore");
+    let id = match std::fs::read_to_string(&pending) {
+        Ok(id) => id,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'), "Invalid restore identifier");
+    let staging = cache.join("restores").join(&id);
+    let rollback = cache.join(format!("previous-{id}"));
+    let original_saved = rollback.join("original-saved");
+    if !original_saved.try_exists()? {
+        anyhow::ensure!(staging.join("gigaam.sqlite3").is_file(), "Prepared library database is missing");
+    }
+    let old_prefix = staging.canonicalize()?.to_string_lossy().into_owned();
+    std::fs::create_dir_all(&rollback)?;
+    let entries = ["gigaam.sqlite3-wal", "gigaam.sqlite3-shm", "gigaam.sqlite3-journal", "live", "imports", "images", "gigaam.sqlite3"];
+    if !original_saved.try_exists()? {
+        let unfinished_backup = pending_library_manifest(root);
+        if unfinished_backup.try_exists()? {
+            std::fs::rename(unfinished_backup.parent().unwrap(), rollback.join("pending-files-v2"))?;
+        }
+        for name in entries {
+            let source = root.join(name);
+            if source.try_exists()? {
+                let saved = rollback.join(name);
+                anyhow::ensure!(!saved.try_exists()?, "Original and rollback entries both exist: {name}");
+                std::fs::rename(source, saved)?;
+            }
+        }
+        std::fs::create_dir(&original_saved)?;
+    }
+    for name in ["live", "imports", "images", "gigaam.sqlite3"] {
+        let source = staging.join(name);
+        if source.try_exists()? { std::fs::rename(source, root.join(name))?; }
+    }
+    let new_prefix = root.canonicalize()?.to_string_lossy().into_owned();
+    let mut database = rusqlite::Connection::open_with_flags(root.join("gigaam.sqlite3"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let transaction = database.transaction()?;
+    let old_prefix = format!("{old_prefix}{}", std::path::MAIN_SEPARATOR);
+    let new_prefix = format!("{new_prefix}{}", std::path::MAIN_SEPARATOR);
+    for column in ["source_path", "audio_path"] {
+        transaction.execute(&format!("UPDATE transcriptions SET {column}=?2 || substr({column},length(?1)+1) WHERE substr({column},1,length(?1))=?1"), rusqlite::params![old_prefix, new_prefix])?;
+    }
+    transaction.commit()?;
+    std::fs::remove_file(pending)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn confirmed_library_restore_resumes_and_preserves_previous_library() {
+    use std::fs;
+    let root = std::env::temp_dir().join(new_id());
+    let cache = root.join("library-backup");
+    let staging = cache.join("restores/test");
+    let previous = cache.join("previous-test");
+    fs::create_dir_all(staging.join("imports")).unwrap();
+    fs::create_dir_all(&previous).unwrap();
+    fs::write(previous.join("gigaam.sqlite3-wal"), b"already moved").unwrap();
+    fs::write(root.join("gigaam.sqlite3"), b"previous database").unwrap();
+    let audio = staging.join("imports/test.wav");
+    fs::write(&audio, b"restored audio").unwrap();
+    let database = rusqlite::Connection::open(staging.join("gigaam.sqlite3")).unwrap();
+    database.execute_batch("CREATE TABLE transcriptions (source_path TEXT, audio_path TEXT)").unwrap();
+    database.execute("INSERT INTO transcriptions VALUES (?1, ?1)", [audio.canonicalize().unwrap().to_str().unwrap()]).unwrap();
+    drop(database);
+    apply_pending_library_restore(&root).unwrap();
+    assert_eq!(fs::read(root.join("gigaam.sqlite3")).unwrap(), b"previous database");
+    fs::write(cache.join("pending-restore"), "test").unwrap();
+    apply_pending_library_restore(&root).unwrap();
+    assert_eq!(fs::read(previous.join("gigaam.sqlite3")).unwrap(), b"previous database");
+    assert_eq!(fs::read(previous.join("gigaam.sqlite3-wal")).unwrap(), b"already moved");
+    let database = rusqlite::Connection::open(root.join("gigaam.sqlite3")).unwrap();
+    let path: String = database.query_row("SELECT audio_path FROM transcriptions", [], |row| row.get(0)).unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"restored audio");
+    assert!(!cache.join("pending-restore").exists());
+    drop(database);
+    fs::remove_dir_all(root).unwrap();
+}
+
+struct LibraryBackupOperation<'a>(&'a LibraryBackupState);
+
+impl<'a> LibraryBackupOperation<'a> {
+    fn begin(state: &'a LibraryBackupState) -> Result<Self, String> {
+        let mut status = state.lock().map_err(|_| "Backup status unavailable")?;
+        if status.running { return Err("A library backup or restore is already running".into()); }
+        status.running = true;
+        status.error = None;
+        status.progress = LibraryProgress::default();
+        Ok(Self(state))
+    }
+}
+
+impl Drop for LibraryBackupOperation<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut status) = self.0.lock() {
+            status.running = false;
+            status.progress.current.clear();
+        }
+    }
+}
+
+#[tauri::command]
+fn library_backup_set_automatic(app: tauri::AppHandle, state: tauri::State<'_, LibraryBackupState>, enabled: bool) -> Result<(), String> {
+    let root = app.path().app_data_dir().map_err(|error| error.to_string())?;
+    let mut status = state.lock().map_err(|_| "Backup status unavailable")?;
+    let path = root.join("library-backup-automatic");
+    std::fs::write(path, if enabled { "1" } else { "0" }).map_err(|error| error.to_string())?;
+    status.automatic = enabled;
+    Ok(())
+}
+
+fn start_library_backup_worker(root: std::path::PathBuf, state: LibraryBackupState) {
+    std::thread::spawn(move || {
+        let Ok(store) = Store::open_read_only(&root.join("gigaam.sqlite3")) else { return };
+        let mut observed = None;
+        let mut saved = None;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            let pending = pending_library_manifest(&root).is_file();
+            let automatic = state.lock().is_ok_and(|status| status.automatic);
+            if !automatic && !pending {
+                observed = None;
+                saved = None;
+                continue;
+            }
+            let Ok(version) = store.data_version() else { continue };
+            if (pending || library_backup_due(observed, saved, version))
+                && google_drive::connected() && run_library_backup(&root, &state, pending).is_ok() {
+                if !pending { saved = Some(version); }
+            }
+            observed = Some(version);
+        }
+    });
+}
+
+fn library_backup_due(observed: Option<i64>, saved: Option<i64>, version: i64) -> bool {
+    observed == Some(version) && saved != Some(version)
+}
+
+#[cfg(test)]
+#[test]
+fn library_backup_coalesces_changes_and_retries_unsaved_versions() {
+    assert!(!library_backup_due(None, None, 1));
+    assert!(!library_backup_due(Some(1), None, 2));
+    assert!(library_backup_due(Some(2), None, 2));
+    assert!(library_backup_due(Some(2), Some(1), 2));
+    assert!(!library_backup_due(Some(2), Some(2), 2));
+}
+
+#[cfg(test)]
+#[test]
+fn library_backup_operation_excludes_parallel_restore_and_releases_on_drop() {
+    let state = LibraryBackupState::default();
+    let operation = LibraryBackupOperation::begin(&state).unwrap();
+    assert!(state.lock().unwrap().running);
+    assert!(LibraryBackupOperation::begin(&state).is_err());
+    drop(operation);
+    assert!(!state.lock().unwrap().running);
+    assert!(LibraryBackupOperation::begin(&state).is_ok());
+}
+
+fn run_library_backup(root: &std::path::Path, state: &LibraryBackupState, resume_only: bool) -> Result<(), String> {
+    let _operation = LibraryBackupOperation::begin(state)?;
+    if resume_only && !pending_library_manifest(root).is_file() { return Ok(()); }
+    state.lock().map_err(|_| "Backup status unavailable")?.progress.operation = "backup";
+    let result = save_library_backup(root, |manifest, workspace, sources| {
+        google_drive::upload_whole_library(manifest, workspace, sources, &mut |path, done, total| library_progress(state, path, done, total))
+    }).and_then(|()| {
+        let verified_at = now_ms();
+        let directory = root.join("library-backup");
+        let temporary = directory.join(format!("{}.timestamp", new_id()));
+        let saved = std::fs::write(&temporary, verified_at.to_string())
+            .and_then(|()| std::fs::rename(&temporary, directory.join("last-success-v2")));
+        if let Err(error) = saved {
+            let _ = std::fs::remove_file(temporary);
+            return Err(format!("Backup verified on Drive, but the timestamp could not be saved: {error}"));
+        }
+        Ok(verified_at)
+    });
+    let mut status = state.lock().map_err(|_| "Backup status unavailable")?;
+    match &result {
+        Ok(verified_at) => status.last_success_ms = Some(*verified_at),
+        Err(error) => status.error = Some(error.clone()),
+    }
+    result.map(|_| ())
+}
+
+fn pending_library_manifest(root: &std::path::Path) -> std::path::PathBuf {
+    root.join("library-backup/pending-files-v2/manifest.json")
+}
+
+fn save_library_backup(
+    root: &std::path::Path,
+    upload: impl FnOnce(&backup_files::Manifest, &std::path::Path, &[PathBuf]) -> Result<(), String>,
+) -> Result<(), String> {
+    let cache = root.join("library-backup");
+    std::fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
+    let pending = pending_library_manifest(root);
+    let workspace = pending.parent().unwrap();
+    let mut previous = None;
+    match std::fs::read(&pending) {
+        Ok(bytes) => {
+            let manifest: backup_files::Manifest = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+            manifest.validate().map_err(|error| error.to_string())?;
+            let sources = match std::fs::read(workspace.join("sources.json")) {
+                Ok(bytes) => {
+                    let mut paths: Vec<PathBuf> = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+                    if paths.len() != manifest.files.len() { return Err("Invalid backup source list".into()); }
+                    for (file, path) in manifest.files.iter().zip(&mut paths) {
+                        if file.path == "gigaam.sqlite3" { *path = workspace.join("gigaam.sqlite3"); }
+                    }
+                    paths
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound =>
+                    (0..manifest.files.len()).map(|index| workspace.join("files").join(index.to_string())).collect(),
+                Err(error) => return Err(error.to_string()),
+            };
+            if manifest.files.iter().zip(&sources).all(|(file, path)| file.matches(path).unwrap_or(false)) {
+                previous = Some((manifest, sources));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.to_string()),
+    }
+    let (manifest, sources) = match previous {
+            Some(plan) => plan,
+            None => {
+                let store = Store::open_read_only(&root.join("gigaam.sqlite3"))
+                    .map_err(|error| error.to_string())?;
+                if store.has_active().map_err(|error| error.to_string())? {
+                    return Err("Library backup will be available when recording and recognition finish".into());
+                }
+                let staging = cache.join(format!("capture-{}", new_id()));
+                std::fs::create_dir(&staging).map_err(|error| error.to_string())?;
+                let result = (|| -> anyhow::Result<_> {
+                    let inventory = store.backup_inventory(root, &staging)?;
+                    let manifest = backup_files::Manifest::from_sources(&inventory)?;
+                    let mut sources: Vec<_> = inventory.into_iter().map(|(_, path)| path).collect();
+                    std::fs::write(staging.join("sources.json"), serde_json::to_vec(&sources)?)?;
+                    std::fs::write(staging.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
+                    let obsolete = cache.join(format!("obsolete-{}", new_id()));
+                    if pending.is_file() { std::fs::rename(workspace, &obsolete)?; }
+                    if let Err(error) = std::fs::rename(&staging, workspace) {
+                        if obsolete.is_dir() { std::fs::rename(&obsolete, workspace)?; }
+                        return Err(error.into());
+                    }
+                    if obsolete.is_dir() { let _ = std::fs::remove_dir_all(obsolete); }
+                    for (file, path) in manifest.files.iter().zip(&mut sources) {
+                        if file.path == "gigaam.sqlite3" { *path = workspace.join("gigaam.sqlite3"); }
+                    }
+                    Ok((manifest, sources))
+                })();
+                if result.is_err() { let _ = std::fs::remove_dir_all(staging); }
+                result.map_err(|error| error.to_string())?
+            }
+    };
+    upload(&manifest, workspace, &sources)?;
+    let completed = cache.join(format!("published-{}", new_id()));
+    std::fs::rename(workspace, &completed).map_err(|error| error.to_string())?;
+    let _ = std::fs::remove_dir_all(completed);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn interrupted_backup_reuses_the_same_manifest_until_publication_succeeds() {
+    let root = std::env::temp_dir().join(new_id());
+    let pending = pending_library_manifest(&root);
+    std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+    let workspace = pending.parent().unwrap();
+    let database = workspace.join("gigaam.sqlite3");
+    std::fs::write(&database, b"snapshot").unwrap();
+    let audio = root.join("original.ogg");
+    std::fs::write(&audio, b"audio").unwrap();
+    let manifest = backup_files::Manifest::from_sources(&[
+        ("gigaam.sqlite3".into(), database.clone()),
+        ("imports/recording.ogg".into(), audio.clone()),
+    ]).unwrap();
+    let snapshot = serde_json::to_vec(&manifest).unwrap();
+    std::fs::write(&pending, &snapshot).unwrap();
+    std::fs::write(workspace.join("sources.json"), serde_json::to_vec(&[&database, &audio]).unwrap()).unwrap();
+
+    // No live database is present: both attempts must use the saved snapshot.
+    assert_eq!(save_library_backup(&root, |_, _, _| Err("interrupted".into())), Err("interrupted".into()));
+    assert_eq!(std::fs::read(&pending).unwrap(), snapshot);
+    save_library_backup(&root, |manifest, workspace, sources| {
+        assert_eq!(serde_json::to_vec(manifest).unwrap(), snapshot);
+        assert_eq!(sources, &[database, audio.clone()]);
+        assert!(!workspace.join("files").exists());
+        Ok(())
+    }).unwrap();
+    assert!(!pending.exists());
+    assert_eq!(std::fs::read(audio).unwrap(), b"audio");
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 struct WorkerHandle(Sender<()>);
@@ -797,7 +1056,7 @@ fn session_audio_files(
                 if matches!(
                     path.extension().and_then(|ext| ext.to_str()),
                     Some("flac" | "wav" | "mp3" | "ogg")
-                ) && path.file_stem().and_then(|stem| stem.to_str()) != Some("mixed")
+                ) && !live::is_mixed_archive(&path)
                 {
                     files.push(path.to_string_lossy().into_owned());
                 }
@@ -897,7 +1156,7 @@ fn mixed_session_audio(id: String, app: tauri::AppHandle) -> Result<String, Stri
             matches!(
                 path.extension().and_then(|ext| ext.to_str()),
                 Some("flac" | "wav" | "mp3" | "ogg")
-            ) && path.file_stem().and_then(|stem| stem.to_str()) != Some("mixed")
+            ) && !live::is_mixed_archive(path)
         })
         .collect();
     inputs.sort();
@@ -908,7 +1167,7 @@ fn mixed_session_audio(id: String, app: tauri::AppHandle) -> Result<String, Stri
         return Ok(inputs[0].to_string_lossy().into_owned());
     }
     let offsets: std::collections::HashMap<String, f64> =
-        std::fs::read_to_string(directory.join("tracks.json"))
+        live::read_track_manifest(&directory)
             .ok()
             .and_then(|text| serde_json::from_str::<Vec<TrackOffset>>(&text).ok())
             .map(|tracks| {
@@ -935,7 +1194,11 @@ fn mixed_session_audio(id: String, app: tauri::AppHandle) -> Result<String, Stri
             (path, offset)
         })
         .collect();
-    let output = directory.join(format!("mixed.{extension}"));
+    let started_ms = app.state::<Arc<Mutex<Store>>>().lock().map_err(|error| error.to_string())?
+        .get(&id).map_err(|error| error.to_string())?
+        .map_or_else(now_ms, |record| record.created_ms);
+    let stem = live::mixed_archive_stem(tracks.iter().map(|(path, _)| path.as_path()), started_ms);
+    let output = directory.join(format!("{stem}.{extension}"));
     let log_path = debug_log_path(&app);
     let log = |message: &str| {
         if let Some(path) = log_path.as_ref() {
@@ -1666,16 +1929,23 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            if let Ok(root)=app.path().app_data_dir() { drive_outbox::start_worker(root,app.handle().clone()); }
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
+            apply_pending_library_restore(&data_dir)?;
             let mut store = Store::open(data_dir.join("gigaam.sqlite3"))?;
             store.recover_interrupted(now_ms())?;
+            store.migrate_mixed_archives(&data_dir)?;
             let store = Arc::new(Mutex::new(store));
             let model_dir = data_dir.join("models");
             let worker = start_worker(store.clone(), model_dir.clone());
             worker.0.send(()).map_err(std::io::Error::other)?;
             app.manage(store);
+            let last_success_ms = std::fs::read_to_string(data_dir.join("library-backup/last-success-v2"))
+                .ok().and_then(|value| value.parse().ok());
+            let automatic = std::fs::read_to_string(data_dir.join("library-backup-automatic")).is_ok_and(|value| value == "1");
+            let backup = Arc::new(Mutex::new(LibraryBackupStatus { last_success_ms, automatic, ..Default::default() }));
+            start_library_backup_worker(data_dir.clone(), backup.clone());
+            app.manage(backup);
             app.manage(worker);
             app.manage(ModelManager::new(model_dir));
             app.manage(LiveState::new());
@@ -1690,6 +1960,11 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            library_backup_status,
+            library_backup_prepare_restore,
+            library_backup_apply_restore,
+            library_backup_set_automatic,
+            library_backup_save_now,
             summarize_ollama,
             cancel_summary,
             list_summary_models,
@@ -1708,19 +1983,6 @@ pub fn run() {
             google_drive_connect,
             google_drive_disconnect,
             google_drive_connected,
-            google_drive_queue_status,
-            google_drive_prepare_folder,
-            google_drive_upload,
-            google_drive_resolve,
-            google_drive_snapshots,
-            google_drive_branches,
-            google_drive_tree,
-            google_drive_selection,
-            google_drive_save_selection,
-            google_drive_trash_snapshot,
-            google_drive_restored_ids,
-            google_drive_local_lineage,
-            google_drive_restore,
             load_organization,
             save_organization,
             enqueue_files,

@@ -2,7 +2,8 @@
 	import { onMount } from 'svelte';
 	import '@toast-ui/editor/dist/toastui-editor.css';
 	import '@toast-ui/editor/dist/theme/toastui-editor-dark.css';
-	let { value = $bindable('') }: { value: string } = $props();
+	let { value = $bindable(''), onchange }: { value: string; onchange?: (value: string) => void } = $props();
+	function update(text: string) { value = text; onchange?.(text); }
 	let root: HTMLDivElement;
 	let unavailable = $state(false);
 	onMount(() => {
@@ -18,13 +19,13 @@
 				reader.onerror = () => window.alert('Could not read image.');
 				reader.readAsDataURL(blob);
 			} } });
-			editor.on('change', () => { value = editor!.getMarkdown(); });
+			editor.on('change', () => update(editor!.getMarkdown()));
 		}).catch(() => { if (!disposed) unavailable = true; });
 		return () => { disposed = true; editor?.destroy(); };
 	});
 </script>
 <div class="markdown-editor" bind:this={root}></div>
-{#if unavailable}<textarea aria-label="Markdown" bind:value rows="16"></textarea>{/if}
+{#if unavailable}<textarea aria-label="Markdown" {value} oninput={(event) => update(event.currentTarget.value)} rows="16"></textarea>{/if}
 <style>
 	.markdown-editor { flex:1; min-height:0; height:100%; }
 	:global(.markdown-editor .toastui-editor-defaultUI) { min-height:0; }

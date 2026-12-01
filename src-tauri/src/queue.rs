@@ -30,15 +30,15 @@ struct TrackOffset {
 fn live_tracks_for(source_path: &str) -> Option<Vec<(std::path::PathBuf, SourceTrack, f64)>> {
     use std::path::Path;
     let source = Path::new(source_path);
-    if !source.file_stem()?.to_str()?.eq_ignore_ascii_case("mixed") {
+    if !crate::live::is_mixed_archive(source) {
         return None;
     }
     let directory = source.parent()?;
-    let listing = std::fs::read_to_string(directory.join("tracks.json")).ok()?;
+    let listing = crate::live::read_track_manifest(directory).ok()?;
     let offsets: Vec<TrackOffset> = serde_json::from_str(&listing).ok()?;
     let mut tracks = Vec::new();
     for entry in offsets {
-        if entry.file.starts_with("mixed.") {
+        if crate::live::is_mixed_archive(Path::new(&entry.file)) {
             continue;
         }
         let path = directory.join(&entry.file);

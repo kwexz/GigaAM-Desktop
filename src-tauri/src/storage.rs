@@ -11,6 +11,57 @@ pub struct Store {
 }
 
 impl Store {
+    pub fn data_version(&self) -> rusqlite::Result<i64> {
+        self.connection.query_row("PRAGMA data_version", [], |row| row.get(0))
+    }
+    pub fn open_read_only(path: &Path) -> rusqlite::Result<Self> {
+        let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(Self { connection })
+    }
+    /// `workspace` must be a fresh private directory owned by the backup job.
+    #[cfg(test)]
+    pub fn backup_library(
+        &self,
+        library_root: &Path,
+        workspace: &Path,
+        blocks: &Path,
+    ) -> anyhow::Result<crate::backup_blocks::LibraryManifest> {
+        let files = self.backup_inventory(library_root, workspace)?;
+        crate::backup_blocks::store_library(&files.iter().map(|(name, path)| (name.as_str(), path.as_path())).collect::<Vec<_>>(), blocks)
+    }
+
+    pub(crate) fn backup_inventory(&self, library_root: &Path, workspace: &Path) -> anyhow::Result<Vec<(String, std::path::PathBuf)>> {
+        use crate::backup_blocks::{recording_audio_files, snapshot_sqlite};
+
+        let snapshot = workspace.join("gigaam.sqlite3");
+        snapshot_sqlite(&self.connection, &snapshot)?;
+        let connection = Connection::open_with_flags(&snapshot, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let copy = Self { connection };
+        let audio = recording_audio_files(library_root, &copy.list_history()?)?;
+        let mut files = vec![("gigaam.sqlite3".into(), snapshot)];
+        files.extend(audio);
+        let mut images = std::collections::BTreeSet::new();
+        for table in ["summaries", "recording_comments"] {
+            let exists: bool = copy.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+                [table], |row| row.get(0),
+            )?;
+            if !exists { continue; }
+            let mut statement = copy.connection.prepare(&format!("SELECT text FROM {table}"))?;
+            for text in statement.query_map([], |row| row.get::<_, String>(0))? {
+                images.extend(crate::note_images::references(&text?).map(|name| format!("images/{name}")));
+            }
+        }
+        let images: Vec<_> = images.into_iter().map(|name| {
+            let path = library_root.join(&name);
+            (name, path)
+        }).collect();
+        files.extend(images);
+        files.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok(files)
+    }
+
     pub fn phrase_recognition(&self) -> rusqlite::Result<bool> {
         self.connection.execute_batch("CREATE TABLE IF NOT EXISTS app_settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)")?;
         Ok(self.connection.query_row("SELECT value FROM app_settings WHERE key='phrase_recognition'", [], |row| row.get::<_, String>(0)).optional()?.as_deref() != Some("false"))
@@ -747,6 +798,52 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn migrate_mixed_archives(&mut self, root: &Path) -> anyhow::Result<()> {
+        for record in self.list_history()? {
+            if !crate::backup_blocks::valid_library_path(&record.id) || record.id.contains('/') {
+                continue;
+            }
+            let directory = root.join("live").join(&record.id);
+            let entries = match std::fs::read_dir(&directory) {
+                Ok(entries) => entries.collect::<Result<Vec<_>, _>>()?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let paths: Vec<_> = entries.iter().map(|entry| entry.path()).collect();
+            let stem = crate::live::mixed_archive_stem(paths.iter().map(|path| path.as_path()), record.created_ms);
+            let legacy_manifest = directory.join("tracks.json");
+            let manifest = directory.join(format!("tracks-{}.json", stem.trim_start_matches("mixed-")));
+            if legacy_manifest.is_file() && !manifest.exists() {
+                std::fs::rename(legacy_manifest, manifest)?;
+            }
+            for extension in ["ogg", "wav", "flac", "mp3"] {
+                let old = directory.join(format!("mixed.{extension}"));
+                if !old.is_file() { continue; }
+                let new = directory.join(format!("{stem}.{extension}"));
+                match std::fs::hard_link(&old, &new) {
+                    Ok(()) => (),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        if crate::backup_files::fingerprint(&old)? != crate::backup_files::fingerprint(&new)? {
+                            continue;
+                        }
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+                // Keep the old name valid until the database points to the new one.
+                let new_path = new.to_string_lossy();
+                let audio_matches = record.audio_path.as_deref().is_some_and(|path| Path::new(path) == old);
+                let source_matches = Path::new(&record.source_path) == old;
+                self.connection.execute(
+                    "UPDATE transcriptions SET audio_path = CASE WHEN ?2 THEN ?4 ELSE audio_path END,
+                     source_path = CASE WHEN ?3 THEN ?4 ELSE source_path END WHERE id = ?1",
+                    params![record.id, audio_matches, source_matches, new_path],
+                )?;
+                std::fs::remove_file(old)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn list_history(&self) -> rusqlite::Result<Vec<Transcription>> {
         let mut statement = self
             .connection
@@ -987,6 +1084,149 @@ fn map_segment(row: &rusqlite::Row<'_>) -> rusqlite::Result<TranscriptSegment> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn snapshot_library_roundtrip_restores_database_and_audio() {
+        use crate::backup_blocks::stage_library_restore;
+        let root = std::env::temp_dir().join(format!("gigaam-roundtrip-{}", crate::new_id()));
+        let source_root = root.join("source"); std::fs::create_dir_all(source_root.join("live/live-id")).unwrap();
+        let imported = root.join("external.wav"); std::fs::write(&imported, b"external audio").unwrap();
+        let live = source_root.join("live/live-id/microphone-a.ogg"); std::fs::write(&live, b"live audio").unwrap();
+        let db_path = source_root.join("gigaam.sqlite3");
+        let workspace = root.join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let mut store = super::Store::open(&db_path).unwrap();
+        let mut file = transcription("file-id", TranscriptionStatus::Completed); file.source_path = imported.to_string_lossy().into_owned();
+        let mut recording = transcription("live-id", TranscriptionStatus::Completed); recording.kind = TranscriptionKind::Live;
+        store.enqueue_batch(&[file, recording]).unwrap();
+        let legacy_summary = "hello ![image](data:image/png;base64,AA==)";
+        store.save_summary("live-id", legacy_summary).unwrap();
+        let comment = "note ![image](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/6T0AAAAASUVORK5CYII=)";
+        let stored = crate::note_images::externalize(&source_root, comment).unwrap();
+        assert!(!stored.contains("base64"));
+        store.save_comments("file-id", &stored).unwrap();
+        store.save_summary("file-id", &stored).unwrap();
+        let image = crate::note_images::references(&stored).next().unwrap();
+        assert!(source_root.join("images").join(image).is_file());
+        let unavailable = root.join("unavailable");
+        std::fs::write(&unavailable, b"not a directory").unwrap();
+        assert!(crate::note_images::externalize(&unavailable, comment).is_err());
+        assert_eq!(store.load_comments("file-id").unwrap(), stored);
+        let blocks = root.join("blocks");
+        let manifest = store.backup_library(&source_root, &workspace, &blocks).unwrap();
+        let restored = root.join("restored");
+        stage_library_restore(&manifest, &blocks, &restored, None).unwrap();
+        let copy = super::Store::open(restored.join("gigaam.sqlite3")).unwrap();
+        assert_eq!(copy.load_summary("live-id").unwrap(), legacy_summary);
+        assert_eq!(crate::note_images::hydrate(&restored, &copy.load_summary("file-id").unwrap()).unwrap(), comment);
+        let restored_comment = copy.load_comments("file-id").unwrap();
+        assert_eq!(crate::note_images::hydrate(&restored, &restored_comment).unwrap(), comment);
+        let restored_file = copy.get("file-id").unwrap().unwrap();
+        assert_eq!(std::fs::read(restored_file.source_path).unwrap(), b"external audio");
+        let restored_live = copy.get("live-id").unwrap().unwrap();
+        assert_eq!(std::fs::read(restored_live.audio_path.unwrap()).unwrap(), b"live audio");
+        assert_eq!(std::fs::read(&imported).unwrap(), b"external audio");
+        drop(copy); drop(store); std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn restored_audio_rebase_rolls_back_on_missing_file() {
+        let root = std::env::temp_dir().join(format!("gigaam-rebase-rollback-{}", crate::new_id()));
+        std::fs::create_dir_all(root.join("imports")).unwrap();
+        let database = root.join("library.sqlite");
+        {
+            let mut store = super::Store::open(&database).unwrap();
+            store.enqueue_batch(&[transcription("first", TranscriptionStatus::Completed), transcription("second", TranscriptionStatus::Completed)]).unwrap();
+        }
+        std::fs::write(root.join("imports/first.wav"), b"audio").unwrap();
+        let empty = || crate::backup_blocks::FileManifest { version: 1, size: 0, blocks: vec![] };
+        let manifest = crate::backup_blocks::LibraryManifest { version: 1, files: vec![crate::backup_blocks::LibraryFile { path: "imports/first.wav".into(), contents: empty() }, crate::backup_blocks::LibraryFile { path: "imports/second.wav".into(), contents: empty() }] };
+        assert!(crate::backup_blocks::rebase_restored_audio(&database, &root, &manifest).is_err());
+        let store = super::Store::open(&database).unwrap();
+        assert_eq!(store.get("first").unwrap().unwrap().source_path, "C:\\missing\\recording.wav");
+        drop(store); std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn restored_live_audio_path_points_to_restored_track() {
+        let root = std::env::temp_dir().join(format!("gigaam-live-rebase-{}", crate::new_id()));
+        std::fs::create_dir_all(root.join("live/live-id")).unwrap();
+        let database = root.join("library.sqlite");
+        {
+            let mut store = super::Store::open(&database).unwrap();
+            let mut record = transcription("live-id", TranscriptionStatus::Completed); record.kind = TranscriptionKind::Live;
+            store.enqueue_batch(&[record]).unwrap();
+        }
+        let audio = root.join("live/live-id/microphone-a.ogg"); std::fs::write(&audio, b"audio").unwrap();
+        let manifest = crate::backup_blocks::LibraryManifest { version: 1, files: vec![crate::backup_blocks::LibraryFile { path: "live/live-id/microphone-a.ogg".into(), contents: crate::backup_blocks::FileManifest { version: 1, size: 5, blocks: vec![] } }] };
+        crate::backup_blocks::rebase_restored_audio(&database, &root, &manifest).unwrap();
+        let store = super::Store::open(&database).unwrap(); let record = store.get("live-id").unwrap().unwrap();
+        assert_eq!(std::path::Path::new(record.audio_path.as_deref().unwrap()), audio.canonicalize().unwrap());
+        drop(store); std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn restored_import_path_points_to_restored_audio_not_original() {
+        let root = std::env::temp_dir().join(format!("gigaam-rebase-{}", crate::new_id()));
+        let restored = root.join("restored"); std::fs::create_dir_all(restored.join("imports")).unwrap();
+        let database = restored.join("library.sqlite");
+        {
+            let mut store = super::Store::open(&database).unwrap();
+            store.enqueue_batch(&[transcription("file-id", TranscriptionStatus::Completed)]).unwrap();
+        }
+        let audio = restored.join("imports/file-id.wav"); std::fs::write(&audio, b"audio").unwrap();
+        let manifest = crate::backup_blocks::LibraryManifest { version: 1, files: vec![crate::backup_blocks::LibraryFile { path: "imports/file-id.wav".into(), contents: crate::backup_blocks::FileManifest { version: 1, size: 5, blocks: vec![] } }] };
+        crate::backup_blocks::rebase_restored_audio(&database, &restored, &manifest).unwrap();
+        let store = super::Store::open(&database).unwrap(); let record = store.get("file-id").unwrap().unwrap();
+        assert_eq!(std::path::Path::new(&record.source_path), audio.canonicalize().unwrap());
+        drop(store); std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn backup_audio_inventory_includes_external_and_live_tracks() {
+        let root = std::env::temp_dir().join(format!("gigaam-inventory-{}", crate::new_id()));
+        let live = root.join("live").join("live-id"); std::fs::create_dir_all(&live).unwrap();
+        let imported = root.join("outside.wav"); std::fs::write(&imported, b"import").unwrap();
+        std::fs::write(live.join("microphone-a.ogg"), b"mic").unwrap();
+        std::fs::write(live.join("system-a.ogg"), b"sys").unwrap();
+        std::fs::write(live.join("mixed.ogg"), b"derived").unwrap();
+        std::fs::write(live.join("tracks.json"), b"[]").unwrap();
+        let mut file = transcription("file-id", TranscriptionStatus::Completed); file.source_path = imported.to_string_lossy().into_owned();
+        let mut recording = transcription("live-id", TranscriptionStatus::Completed); recording.kind = TranscriptionKind::Live;
+        let files = crate::backup_blocks::recording_audio_files(&root, &[file.clone(), recording]).unwrap();
+        assert_eq!(files.len(), 5);
+        assert!(files.iter().any(|(name, path)| name == "imports/file-id.wav" && path == &imported));
+        assert!(files.iter().any(|(name, _)| name.ends_with("/mixed.ogg")));
+        std::fs::remove_file(imported).unwrap();
+        assert!(crate::backup_blocks::recording_audio_files(&root, &[file]).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn mixed_archive_migration_updates_paths_and_backup_inventory() {
+        let root = std::env::temp_dir().join(format!("gigaam-mixed-{}", crate::new_id()));
+        let directory = root.join("live/session");
+        std::fs::create_dir_all(&directory).unwrap();
+        let old = directory.join("mixed.ogg");
+        let new = directory.join("mixed-example.ogg");
+        std::fs::write(&old, b"mix").unwrap();
+        std::fs::write(directory.join("microphone-example.ogg"), b"mic").unwrap();
+        std::fs::write(directory.join("tracks.json"), b"[]").unwrap();
+        let mut store = super::Store::open(root.join("test.sqlite")).unwrap();
+        let mut record = transcription("session", TranscriptionStatus::Completed);
+        record.source_path = old.to_string_lossy().into_owned();
+        record.audio_path = Some(record.source_path.clone());
+        store.enqueue_batch(&[record]).unwrap();
+        store.migrate_mixed_archives(&root).unwrap();
+        store.migrate_mixed_archives(&root).unwrap();
+        let record = store.get("session").unwrap().unwrap();
+        assert_eq!(std::path::Path::new(&record.source_path), new);
+        assert_eq!(record.audio_path.as_deref().map(std::path::Path::new), Some(new.as_path()));
+        assert!(!old.exists());
+        assert_eq!(std::fs::read(&new).unwrap(), b"mix");
+        let files = crate::backup_blocks::recording_audio_files(&root, &[record]).unwrap();
+        assert!(files.iter().any(|(name, _)| name == "live/session/mixed-example.ogg"));
+        assert!(files.iter().any(|(name, _)| name == "live/session/tracks-example.json"));
+        assert!(!directory.join("tracks.json").exists());
+        assert_eq!(crate::live::read_track_manifest(&directory).unwrap(), "[]");
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn legacy_summary_images_survive_reopen() {
         let dir = std::env::temp_dir().join(format!("gigaam-summary-reopen-{}", crate::new_id()));

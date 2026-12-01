@@ -13,9 +13,9 @@
     "windows": [
       {
         "title": "GigaAM Desktop",
-        "width": 960,
+        "width": 1200,
         "height": 640,
-        "minWidth": 1010,
+        "minWidth": 1200,
         "minHeight": 640,
         "resizable": true,
         "dragDropEnabled": true,

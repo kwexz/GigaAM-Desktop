@@ -33,6 +33,7 @@ fn drive_error(status:reqwest::StatusCode,operation:&str)->String {
     else {format!("{operation} (HTTP {})",status.as_u16())}
 }
 
+#[cfg(test)]
 pub fn validate_manifest(value:&serde_json::Value)->Result<(),String>{
     if value["version"]!=1{return Err("Unsupported backup version".into());}
     if let Some(parents)=value.get("merge_parents") {
@@ -84,18 +85,413 @@ fn refresh_access(client:&reqwest::blocking::Client,endpoint:&str,refresh:&str,s
 }
 
 /// Creates only an application-owned folder; never requests broad Drive access.
+#[cfg(test)]
 pub fn ensure_folder() -> Result<String,String> {
+    ensure_app_folder("root-v1", "GigaAM Desktop")
+}
+
+pub fn ensure_library_backup_folder() -> Result<String, String> {
+    ensure_app_folder("library-backup-v1", "GigaAM Desktop — Library Backup")
+}
+
+fn lookup_whole_file(client: &reqwest::blocking::Client, token: &str, base: &str, folder: &str, key: &str, sha256: &str, size: u64) -> Result<Option<String>, String> {
+    if folder.is_empty() || !folder.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) { return Err("Invalid backup folder".into()); }
+    let query = format!("'{folder}' in parents and trashed = false and appProperties has {{ key='gigaamSnapshot' and value='{key}' }}");
+    let mut endpoint = url::Url::parse(&format!("{base}/drive/v3/files")).map_err(|_| "Invalid Drive endpoint")?;
+    endpoint.query_pairs_mut().extend_pairs([("q", query.as_str()), ("fields", "files(id,size,sha256Checksum)"), ("pageSize", "100")]);
+    let response = client.get(endpoint).bearer_auth(token)
+        .send().map_err(|_| "Backup file lookup unavailable")?;
+    if !response.status().is_success() { return Err(drive_error(response.status(), "Backup file lookup failed")); }
+    let result: serde_json::Value = serde_json::from_reader(response).map_err(|_| "Invalid backup file lookup")?;
+    let files = result["files"].as_array().ok_or("Missing backup file lookup results")?;
+    if files.is_empty() { return Ok(None); }
+    Ok(files.iter().find_map(|file| {
+        let id = file["id"].as_str()?;
+        (file["sha256Checksum"].as_str() == Some(sha256)
+            && file["size"].as_str()?.parse::<u64>().ok() == Some(size)
+            && !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))).then(|| id.to_owned())
+    }))
+}
+
+fn backup_folder_for_path(
+    client: &reqwest::blocking::Client, token: &str, base: &str, root: &str,
+    path: &str, create: bool, cache: &mut std::collections::HashMap<String, String>,
+) -> Result<Option<String>, String> {
+    let Some((directory, _)) = path.rsplit_once('/') else { return Ok(Some(root.into())); };
+    if let Some(id) = cache.get(directory) { return Ok(Some(id.clone())); }
+    let mut parent = root.to_owned();
+    let mut prefix = String::new();
+    for name in directory.split('/') {
+        if !prefix.is_empty() { prefix.push('/'); }
+        prefix.push_str(name);
+        if let Some(id) = cache.get(&prefix) {
+            parent = id.clone();
+            continue;
+        }
+        if parent.is_empty() || !parent.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) {
+            return Err("Invalid backup parent folder".into());
+        }
+        let key = format!("{:x}", Sha256::digest(prefix.as_bytes()));
+        let query = format!("'{parent}' in parents and trashed = false and mimeType = 'application/vnd.google-apps.folder' and appProperties has {{ key='gigaamPath' and value='{key}' }}");
+        let endpoint = format!("{base}/drive/v3/files");
+        let mut lookup = url::Url::parse(&endpoint).map_err(|_| "Invalid Drive endpoint")?;
+        lookup.query_pairs_mut().extend_pairs([("q", query.as_str()), ("fields", "files(id)"), ("pageSize", "1")]);
+        let response = client.get(lookup).bearer_auth(token).send().map_err(|_| "Backup folder lookup unavailable")?;
+        if !response.status().is_success() { return Err(drive_error(response.status(), "Backup folder lookup failed")); }
+        let result: serde_json::Value = serde_json::from_reader(response).map_err(|_| "Invalid backup folder lookup")?;
+        let files = result["files"].as_array().ok_or("Missing backup folders")?;
+        parent = if let Some(folder) = files.first() {
+            folder["id"].as_str().ok_or("Drive folder ID missing")?.to_owned()
+        } else if create {
+            let metadata = serde_json::json!({"name":name,"parents":[parent],"mimeType":"application/vnd.google-apps.folder","appProperties":{"gigaamPath":key}});
+            let response = client.post(&endpoint).bearer_auth(token).header("Content-Type", "application/json").body(metadata.to_string())
+                .send().map_err(|_| "Could not create backup folder")?;
+            if !response.status().is_success() { return Err(drive_error(response.status(), "Backup folder creation failed")); }
+            let result: serde_json::Value = serde_json::from_reader(response).map_err(|_| "Invalid backup folder response")?;
+            result["id"].as_str().ok_or("Drive folder ID missing")?.to_owned()
+        } else {
+            return Ok(None);
+        };
+        cache.insert(prefix.clone(), parent.clone());
+    }
+    Ok(Some(parent))
+}
+
+fn backup_drive_filename(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_owned()
+}
+
+fn is_library_backup_key(key: &str) -> bool {
+    ["file-", "path-", "manifest-", "block-"].into_iter().any(|prefix| {
+        key.strip_prefix(prefix).is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
+}
+
+fn write_mirror_file(client: &reqwest::blocking::Client, token: &str, base: &str, parent: &str,
+    key: &str, name: &str, source: &std::path::Path) -> Result<String, String> {
+    let escaped = name.replace('\\', "\\\\").replace('\'', "\\'");
+    let mut endpoint = url::Url::parse(&format!("{base}/drive/v3/files")).map_err(|_| "Invalid Drive endpoint")?;
+    endpoint.query_pairs_mut().extend_pairs([
+        ("q", format!("'{parent}' in parents and trashed = false and name = '{escaped}'").as_str()),
+        ("fields", "nextPageToken,files(id,appProperties)"), ("orderBy", "createdTime desc"), ("pageSize", "100"),
+    ]);
+    let id = loop {
+        let response = client.get(endpoint.clone()).bearer_auth(token).send().map_err(|_| "Drive lookup failed")?;
+        if !response.status().is_success() { return Err(drive_error(response.status(), "Drive lookup failed")); }
+        let page: serde_json::Value = serde_json::from_reader(response).map_err(|_| "Invalid Drive inventory")?;
+        if let Some(id) = page["files"].as_array().ok_or("Missing Drive inventory")?.iter().find_map(|file| {
+            file["appProperties"]["gigaamSnapshot"].as_str().filter(|key| is_library_backup_key(key))?;
+            file["id"].as_str().filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)))
+        }) { break Some(id.to_owned()); }
+        let Some(next) = page["nextPageToken"].as_str() else { break None; };
+        let pairs: Vec<_> = endpoint.query_pairs().into_owned().filter(|(key, _)| key != "pageToken").collect();
+        endpoint.query_pairs_mut().clear().extend_pairs(pairs).append_pair("pageToken", next);
+    };
+    upload_snapshot_content(client, token, parent, key, name, source, base, std::sync::Arc::new(|_, _, _| {}), id.as_deref())
+}
+
+fn backup_file_key(path: &str, sha256: &str) -> String {
+    if path.contains('/') {
+        format!("path-{:x}", Sha256::digest(format!("{path}\n{sha256}").as_bytes()))
+    } else {
+        format!("file-{sha256}")
+    }
+}
+
+#[test]
+fn backup_preserves_local_names_and_distinguishes_full_paths() {
+    assert_eq!(backup_drive_filename("live/session-a/mixed.ogg"), "mixed.ogg");
+    assert_eq!(backup_drive_filename("live/session-b/mixed.ogg"), "mixed.ogg");
+    assert_ne!(backup_file_key("live/session-a/mixed.ogg", "hash"), backup_file_key("live/session-b/mixed.ogg", "hash"));
+    assert_eq!(backup_drive_filename("imports/session-a.ogg"), "session-a.ogg");
+}
+
+pub(crate) fn upload_whole_library(manifest: &crate::backup_files::Manifest, workspace: &std::path::Path, sources: &[std::path::PathBuf], progress: &mut impl FnMut(&str, u64, u64)) -> Result<(), String> {
+    manifest.validate().map_err(|error| error.to_string())?;
+    if sources.len() != manifest.files.len() { return Err("Invalid backup source list".into()); }
+    let folder = ensure_library_backup_folder()?;
+    let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(1800))
+        .redirect(reqwest::redirect::Policy::none()).build().map_err(|_| "HTTP setup failed")?;
+    let base = "https://www.googleapis.com";
+    manifest.start_progress(progress);
+    let mut folders = std::collections::HashMap::new();
+    let mut token = access_token(&client)?;
+    let mut refreshed = std::time::Instant::now();
+    for (file, source) in manifest.files.iter().zip(sources) {
+        progress(&file.path, 0, 1);
+        if refreshed.elapsed() >= Duration::from_secs(1800) {
+            token = access_token(&client)?;
+            refreshed = std::time::Instant::now();
+        }
+        let key = backup_file_key(&file.path, &file.sha256);
+        let parent = backup_folder_for_path(&client, &token, base, &folder, &file.path, true, &mut folders)?
+            .ok_or("Backup folder unavailable")?;
+        if lookup_whole_file(&client, &token, base, &parent, &key, &file.sha256, file.size)?.is_none() {
+            if !file.matches(source).map_err(|error| error.to_string())? { return Err("Local backup file checksum mismatch".into()); }
+            let name = backup_drive_filename(&file.path);
+            let id = write_mirror_file(&client, &token, base, &parent, &key, &name, source)?;
+            let response = client.get(format!("{base}/drive/v3/files/{id}?fields=size,sha256Checksum"))
+                .bearer_auth(&token).send().map_err(|_| "Backup checksum unavailable")?;
+            if !response.status().is_success() { return Err(drive_error(response.status(), "Backup checksum unavailable")); }
+            let metadata: serde_json::Value = serde_json::from_reader(response).map_err(|_| "Invalid backup checksum response")?;
+            if metadata["sha256Checksum"].as_str() != Some(&file.sha256)
+                || metadata["size"].as_str().and_then(|size| size.parse().ok()) != Some(file.size) {
+                return Err("Uploaded file differs from the saved backup plan".into());
+            }
+        }
+        progress(&file.path, 1, 1);
+    }
+    progress("library.json", 0, 1);
+    let token = access_token(&client)?;
+    let path = workspace.join("manifest.json");
+    let (hash, size) = crate::backup_files::fingerprint(&path).map_err(|error| error.to_string())?;
+    let key = format!("manifest-{hash}");
+    let id = match lookup_whole_file(&client, &token, base, &folder, &key, &hash, size)? {
+        Some(id) => id,
+        None => write_mirror_file(&client, &token, base, &folder, &key, "library.json", &path)?,
+    };
+    set_current_library_manifest(&client, &token, base, &folder, &id)?;
+    progress("library.json", 1, 1);
+    Ok(())
+}
+
+// Read-only compatibility for backups created by the previous release.
+const ARCHIVE_PROBE: &str = "Previous versions/library.json";
+
+/// Upload a content-addressed block only if Drive does not already hold it.
+#[cfg(test)]
+fn upload_library_block(
+    client: &reqwest::blocking::Client,
+    token: &str,
+    base: &str,
+    folder: &str,
+    blocks: &std::path::Path,
+    hash: &str,
+) -> Result<(), String> {
+    if hash.len() != 64 || !hash.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err("Invalid backup block hash".into());
+    }
+    let key = format!("block-{hash}");
+    let query = format!("'{folder}' in parents and trashed = false and appProperties has {{ key='gigaamSnapshot' and value='{key}' }}");
+    let mut endpoint = url::Url::parse(&format!("{base}/drive/v3/files")).map_err(|_| "Invalid Drive endpoint")?;
+    endpoint.query_pairs_mut().extend_pairs([("q", query.as_str()), ("fields", "files(sha256Checksum)"), ("pageSize", "1")]);
+    let response = client.get(endpoint)
+        .bearer_auth(token).send().map_err(|_| "Backup block discovery unavailable")?;
+    if !response.status().is_success() {
+        return Err(drive_error(response.status(), "Backup block discovery failed"));
+    }
+    let result: serde_json::Value = serde_json::from_str(&response.text().map_err(|_| "Backup block discovery unavailable")?)
+        .map_err(|_| "Invalid backup block discovery response")?;
+    let files = result["files"].as_array().ok_or("Missing backup block discovery results")?;
+    if let Some(file) = files.first() {
+        return if file["sha256Checksum"].as_str() == Some(hash) { Ok(()) } else { Err("Remote backup block checksum mismatch".into()) };
+    }
+    let path = blocks.join(hash);
+    let data = std::fs::read(&path).map_err(|_| "Local backup block unavailable")?;
+    if data.len() > crate::backup_blocks::BLOCK_SIZE || format!("{:x}", Sha256::digest(&data)) != hash {
+        return Err("Local backup block checksum mismatch".into());
+    }
+    upload_snapshot_api(client, token, folder, &key, hash, &path, base)?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn upload_library_manifest_at(
+    client: &reqwest::blocking::Client,
+    token: &str,
+    base: &str,
+    folder: &str,
+    manifest: &crate::backup_blocks::LibraryManifest,
+    blocks: &std::path::Path,
+    workspace: &std::path::Path,
+    progress: &mut impl FnMut(&str, u64, u64),
+) -> Result<String, String> {
+    let mut checked = std::collections::HashSet::new();
+    progress("", 0, manifest.files.iter().map(|file| file.contents.blocks.len() as u64).sum::<u64>() + 1);
+    for file in &manifest.files {
+        progress(&file.path, crate::backup_blocks::INVENTORY_ONLY, file.contents.blocks.len() as u64);
+    }
+    for file in &manifest.files {
+        let total = file.contents.blocks.len() as u64;
+        progress(&file.path, 0, total);
+        for (index, hash) in file.contents.blocks.iter().enumerate() {
+            if checked.insert(hash) {
+                upload_library_block(client, token, base, folder, blocks, hash)?;
+            }
+            progress(&file.path, index as u64 + 1, total);
+        }
+    }
+    progress("library.json", 0, 1);
+    let bytes = serde_json::to_vec(manifest).map_err(|_| "Could not serialize library manifest")?;
+    let key = format!("manifest-{:x}", Sha256::digest(&bytes));
+    let path = workspace.join(format!("{}.json", crate::new_id()));
+    std::fs::write(&path, bytes).map_err(|_| "Could not write library manifest")?;
+    let result = upload_snapshot_api(client, token, folder, &key, "library.json", &path, base);
+    let _ = std::fs::remove_file(path);
+    let id = result?;
+    set_current_library_manifest(client, token, base, folder, &id)?;
+    progress("library.json", 1, 1);
+    Ok(id)
+}
+
+// Updating one property on the dedicated folder leaves the previous pointer
+// intact until the replacement manifest has passed upload readback.
+fn set_current_library_manifest(
+    client: &reqwest::blocking::Client,
+    token: &str,
+    base: &str,
+    folder: &str,
+    manifest: &str,
+) -> Result<(), String> {
+    for id in [folder, manifest] {
+        if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte)) {
+            return Err("Invalid Drive file ID".into());
+        }
+    }
+    let body = serde_json::json!({"appProperties": {"currentLibraryManifest": manifest}});
+    let response = client.patch(format!("{base}/drive/v3/files/{folder}?fields=appProperties"))
+        .bearer_auth(token)
+        .header("Content-Type", "application/json")
+        .body(body.to_string())
+        .send().map_err(|_| "Current backup update unavailable")?;
+    if !response.status().is_success() {
+        return Err(drive_error(response.status(), "Current backup update failed"));
+    }
+    let result: serde_json::Value = serde_json::from_str(&response.text().map_err(|_| "Current backup response unavailable")?)
+        .map_err(|_| "Invalid current backup response")?;
+    if result["appProperties"]["currentLibraryManifest"].as_str() != Some(manifest) {
+        return Err("Drive did not confirm the current backup".into());
+    }
+    Ok(())
+}
+
+fn read_current_library_manifest(
+    client: &reqwest::blocking::Client,
+    token: &str,
+    base: &str,
+    folder: &str,
+) -> Result<serde_json::Value, String> {
+    let valid_id = |id: &str| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte));
+    if !valid_id(folder) { return Err("Invalid backup folder ID".into()); }
+    let get = |path: &str| {
+        let response = client.get(format!("{base}/drive/v3/files/{path}"))
+            .bearer_auth(token).send().map_err(|_| "Library backup unavailable")?;
+        if !response.status().is_success() {
+            return Err(drive_error(response.status(), "Could not read library backup"));
+        }
+        Ok(response)
+    };
+    let metadata: serde_json::Value = serde_json::from_reader(get(&format!("{folder}?fields=appProperties"))?)
+        .map_err(|_| "Invalid backup folder metadata")?;
+    let id = metadata["appProperties"]["currentLibraryManifest"].as_str()
+        .filter(|id| valid_id(id)).ok_or("No current library backup")?;
+    let metadata: serde_json::Value = serde_json::from_reader(get(&format!("{id}?fields=parents,appProperties,trashed"))?)
+        .map_err(|_| "Invalid backup manifest metadata")?;
+    if metadata["trashed"].as_bool() != Some(false) || !metadata["parents"].as_array()
+        .is_some_and(|parents| parents.iter().any(|parent| parent.as_str() == Some(folder))) {
+        return Err("Current manifest is not in the backup folder".into());
+    }
+    const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    get(&format!("{id}?alt=media"))?.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut bytes)
+        .map_err(|_| "Library manifest download interrupted")?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES { return Err("Library manifest is too large".into()); }
+    let key = format!("manifest-{:x}", Sha256::digest(&bytes));
+    if metadata["appProperties"]["gigaamSnapshot"].as_str() != Some(key.as_str()) {
+        return Err("Library manifest checksum mismatch".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "Invalid library manifest".into())
+}
+
+pub fn restore_current_library(
+    blocks: &std::path::Path,
+    staging: &std::path::Path,
+    local: Option<&std::path::Path>,
+    progress: &mut impl FnMut(&str, u64, u64),
+) -> anyhow::Result<u64> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(1800)).redirect(reqwest::redirect::Policy::none()).build()?;
+    let token = access_token(&client).map_err(anyhow::Error::msg)?;
+    let base = "https://www.googleapis.com";
+    let folder = ensure_library_backup_folder().map_err(anyhow::Error::msg)?;
+    let raw: serde_json::Value = read_current_library_manifest(&client, &token, base, &folder).map_err(anyhow::Error::msg)?;
+    if raw["version"].as_u64() == Some(2) {
+        let manifest = serde_json::from_value(raw)?;
+        let mut folders = std::collections::HashMap::new();
+        let archive = backup_folder_for_path(&client, &token, base, &folder, ARCHIVE_PROBE, false, &mut folders)
+            .map_err(anyhow::Error::msg)?;
+        return crate::backup_files::restore(&manifest, staging, local, |file, target| {
+            let key = backup_file_key(&file.path, &file.sha256);
+            let parent = backup_folder_for_path(&client, &token, base, &folder, &file.path, false, &mut folders)
+                .map_err(anyhow::Error::msg)?;
+            let lookup = |parent: &str, key: &str| lookup_whole_file(&client, &token, base, parent, key, &file.sha256, file.size)
+                .map_err(anyhow::Error::msg);
+            let nested = match parent.as_deref() {
+                Some(parent) if parent != folder => lookup(parent, &key)?,
+                _ => None,
+            };
+            let flat_key = format!("file-{}", file.sha256);
+            let id = match nested {
+                Some(id) => id,
+                None => match lookup(&folder, &flat_key)? {
+                    Some(id) => id,
+                    None => {
+                        let archived = if let Some(archive) = archive.as_deref() {
+                            match lookup(archive, &key)? {
+                                None if key != flat_key => lookup(archive, &flat_key)?,
+                                found => found,
+                            }
+                        } else { None };
+                        archived.ok_or_else(|| anyhow::anyhow!("Backup file unavailable: {}", file.path))?
+                    }
+                },
+            };
+            let response = client.get(format!("{base}/drive/v3/files/{id}?alt=media")).bearer_auth(&token).send()?;
+            anyhow::ensure!(response.status().is_success(), drive_error(response.status(), "Backup file download failed"));
+            store_download(response, target, file.size).map_err(anyhow::Error::msg)
+        }, progress);
+    }
+    let manifest = serde_json::from_value(raw)?;
+    std::fs::create_dir_all(blocks)?;
+    crate::backup_blocks::stage_library_restore_with_progress(&manifest, blocks, staging, local, |hash, size| {
+        download_library_block(&client, &token, base, &folder, blocks, hash, size)
+    }, progress)
+}
+
+fn download_library_block(
+    client: &reqwest::blocking::Client, token: &str, base: &str, folder: &str,
+    blocks: &std::path::Path, hash: &str, size: usize,
+) -> anyhow::Result<()> {
+    let mut endpoint = url::Url::parse(&format!("{base}/drive/v3/files"))?;
+    let query = format!("'{folder}' in parents and trashed = false and appProperties has {{ key='gigaamSnapshot' and value='block-{hash}' }}");
+    endpoint.query_pairs_mut().extend_pairs([("q", query.as_str()), ("fields", "files(id)"), ("pageSize", "1")]);
+    let response = client.get(endpoint).bearer_auth(token).send()?;
+    anyhow::ensure!(response.status().is_success(), drive_error(response.status(), "Backup block lookup failed"));
+    let metadata: serde_json::Value = serde_json::from_reader(response)?;
+    let id = metadata["files"][0]["id"].as_str()
+        .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte)))
+        .ok_or_else(|| anyhow::anyhow!("Backup block unavailable"))?;
+    let response = client.get(format!("{base}/drive/v3/files/{id}?alt=media")).bearer_auth(token).send()?;
+    anyhow::ensure!(response.status().is_success(), drive_error(response.status(), "Backup block download failed"));
+    let mut data = Vec::with_capacity(size);
+    response.take(size as u64 + 1).read_to_end(&mut data)?;
+    anyhow::ensure!(data.len() == size && format!("{:x}", Sha256::digest(&data)) == hash, "Remote backup block checksum mismatch");
+    store_download(data.as_slice(), &blocks.join(hash), size as u64).map_err(anyhow::Error::msg)
+}
+
+fn ensure_app_folder(namespace: &str, name: &str) -> Result<String, String> {
     let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none()).build().map_err(|_| "HTTP setup failed")?;
     let token = access_token(&client)?;
     let mut endpoint = url::Url::parse("https://www.googleapis.com/drive/v3/files").unwrap();
-    endpoint.query_pairs_mut().extend_pairs([("q","trashed = false and mimeType = 'application/vnd.google-apps.folder' and appProperties has { key='gigaam' and value='root-v1' }"),("fields","files(id)"),("pageSize","1")]);
+    let query = format!("trashed = false and mimeType = 'application/vnd.google-apps.folder' and appProperties has {{ key='gigaam' and value='{namespace}' }}");
+    endpoint.query_pairs_mut().extend_pairs([("q",query.as_str()),("fields","files(id)"),("pageSize","1")]);
     let response = client.get(endpoint)
         .bearer_auth(&token)
         .send().map_err(|_| "Google Drive unavailable")?;
     if !response.status().is_success() { return Err(drive_error(response.status(),"Could not discover application folder")); }
     let result: serde_json::Value = serde_json::from_str(&response.text().map_err(|_| "Drive response unavailable")?).map_err(|_| "Invalid Drive response")?;
     if let Some(id) = result["files"][0]["id"].as_str() { return Ok(id.to_owned()); }
-    let body = serde_json::json!({"name":"GigaAM Desktop","mimeType":"application/vnd.google-apps.folder","appProperties":{"gigaam":"root-v1"}});
+    let body = serde_json::json!({"name":name,"mimeType":"application/vnd.google-apps.folder","appProperties":{"gigaam":namespace}});
     let response = client.post("https://www.googleapis.com/drive/v3/files").bearer_auth(&token).header("Content-Type","application/json").body(body.to_string()).send().map_err(|_| "Could not create Drive folder")?;
     if !response.status().is_success() { return Err(drive_error(response.status(),"Google rejected application folder creation")); }
     let result: serde_json::Value = serde_json::from_str(&response.text().map_err(|_| "Drive response unavailable")?).map_err(|_| "Invalid Drive response")?;
@@ -104,9 +500,11 @@ pub fn ensure_folder() -> Result<String,String> {
 
 /// Resumable streaming upload with content verification. Existing snapshots are
 /// immutable: a failed attempt cannot overwrite a previously valid backup.
+#[cfg(test)]
 pub fn upload_snapshot(folder: &str, key: &str, name: &str, path: &std::path::Path) -> Result<String,String> {
     upload_snapshot_progress(folder,key,name,path,|_,_,_|{})
 }
+#[cfg(test)]
 pub fn upload_snapshot_progress(folder: &str, key: &str, name: &str, path: &std::path::Path, progress:impl Fn(&str,u64,u64)+Send+Sync+'static) -> Result<String,String> {
     let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(600)).redirect(reqwest::redirect::Policy::none()).build().map_err(|_| "HTTP setup failed")?;
     let token = access_token(&client)?;
@@ -140,8 +538,21 @@ fn upload_snapshot_api_progress(client:&reqwest::blocking::Client,token:&str,fol
         })();let _=std::fs::remove_file(temporary);
         if compare?{return Ok(id.to_owned());}return Err("Snapshot identity conflict; both copies retained".into());
     }
-    let metadata = serde_json::json!({"name":name,"parents":[folder],"appProperties":{"gigaamSnapshot":key}});
-    let response = initialize_upload(client,&format!("{base}/upload/drive/v3/files?uploadType=resumable&fields=id,size"),token,&metadata,size)?;
+    upload_snapshot_content(client, token, folder, key, name, path, base, progress, None)
+}
+
+fn upload_snapshot_content(client: &reqwest::blocking::Client, token: &str, folder: &str, key: &str, name: &str, path: &std::path::Path, base: &str, progress: std::sync::Arc<dyn Fn(&str,u64,u64)+Send+Sync>, replace_id: Option<&str>) -> Result<String,String> {
+    let size = std::fs::metadata(path).map_err(|_| "Backup source unavailable")?.len();
+    let mut metadata = serde_json::json!({"name":name,"appProperties":{"gigaamSnapshot":key}});
+    let response = if let Some(id) = replace_id {
+        client.patch(format!("{base}/upload/drive/v3/files/{id}?uploadType=resumable&fields=id,size"))
+            .bearer_auth(token).header("Content-Type", "application/json")
+            .header("X-Upload-Content-Length", size).body(metadata.to_string()).send()
+            .map_err(|_| "Drive update initialization failed")?
+    } else {
+        metadata["parents"] = serde_json::json!([folder]);
+        initialize_upload(client,&format!("{base}/upload/drive/v3/files?uploadType=resumable&fields=id,size"),token,&metadata,size)?
+    };
     if !response.status().is_success() { return Err(drive_error(response.status(),"Drive rejected upload initialization")); }
     let location = response.headers().get(reqwest::header::LOCATION).and_then(|value| value.to_str().ok()).ok_or("Drive upload URL missing")?;
     let location = if cfg!(test)&&base.starts_with("http://127.0.0.1:"){let url=url::Url::parse(location).map_err(|_|"Invalid test session")?;if url.origin()!=url::Url::parse(base).unwrap().origin(){return Err("Untrusted test session".into());}url}else{validate_upload_destination(location)?};
@@ -149,6 +560,7 @@ fn upload_snapshot_api_progress(client:&reqwest::blocking::Client,token:&str,fol
     if !response.status().is_success() { return Err(drive_error(response.status(),"Drive upload failed; local backup retained")); }
     let result: serde_json::Value = serde_json::from_str(&response.text().map_err(|_| "Upload response unavailable")?).map_err(|_| "Invalid upload response")?;
     let id = result["id"].as_str().ok_or("Uploaded file ID missing")?.to_owned();
+    if replace_id.is_some_and(|expected| expected != id) { return Err("Drive returned a different file ID".into()); }
     // Independent remote readback: count and SHA256 compare without holding audio in RAM.
     let mut local = std::fs::File::open(path).map_err(|_| "Backup source unavailable")?;
     let mut expected = Sha256::new(); let mut buffer = [0u8;65536];
@@ -162,6 +574,7 @@ fn upload_snapshot_api_progress(client:&reqwest::blocking::Client,token:&str,fol
     Ok(id)
 }
 
+#[cfg(test)]
 fn put_upload_body(client:&reqwest::blocking::Client,location:url::Url,token:&str,path:&std::path::Path,size:u64)->Result<reqwest::blocking::Response,String>{
     put_upload_body_progress(client,location,token,path,size,std::sync::Arc::new(|_,_,_|{}))
 }
@@ -183,6 +596,7 @@ pub struct RemoteFile { pub id: String, pub name: String }
 #[derive(serde::Serialize)]
 pub struct SnapshotBranch { pub file_id:String,pub original_id:String,pub revision:String,pub concurrent:bool,pub is_head:bool,pub name:String,pub organization:serde_json::Value,pub organization_recording_id:String }
 
+#[cfg(test)]
 fn branches_for_group(original:&str,values:Vec<(String,serde_json::Value)>)->Vec<SnapshotBranch>{
     let manifests:Vec<_>=values.iter().map(|(_,value)|value.clone()).collect();
     let heads=crate::drive_outbox::conflict_heads(&manifests);let concurrent=heads.len()>1;
@@ -193,6 +607,7 @@ fn branches_for_group(original:&str,values:Vec<(String,serde_json::Value)>)->Vec
     }).collect()
 }
 
+#[cfg(test)]
 fn validate_revision_graph(values:&[(String,serde_json::Value)])->Result<(),String>{
     let mut parents:std::collections::HashMap<&str,Vec<&str>>=Default::default();
     let mut snapshots:std::collections::HashMap<&str,&serde_json::Value>=Default::default();
@@ -223,6 +638,7 @@ fn validate_upload_destination(location:&str)->Result<url::Url,String>{
     Ok(url)
 }
 
+#[cfg(test)]
 fn snapshot_original_id(value:&serde_json::Value)->Result<&str,String>{
     let valid=|id:&&str| !id.trim().is_empty();
     value["original_recording_id"].as_str().filter(valid)
@@ -230,6 +646,7 @@ fn snapshot_original_id(value:&serde_json::Value)->Result<&str,String>{
         .ok_or_else(||"Snapshot identity missing".into())
 }
 
+#[cfg(test)]
 pub fn discover_branches()->Result<Vec<SnapshotBranch>,String>{
     Ok(discover_snapshot_tree()?.branches)
 }
@@ -237,6 +654,7 @@ pub fn discover_branches()->Result<Vec<SnapshotBranch>,String>{
 #[derive(serde::Serialize)]
 pub struct SnapshotTree { pub snapshots:Vec<RemoteFile>,pub branches:Vec<SnapshotBranch> }
 
+#[cfg(test)]
 pub fn discover_snapshot_tree()->Result<SnapshotTree,String>{
     let files=list_snapshots()?;
     let root=std::env::temp_dir().join(format!("gigaam-drive-discovery-{}",crate::new_id()));
@@ -264,6 +682,7 @@ pub fn discover_snapshot_tree()->Result<SnapshotTree,String>{
     let _=std::fs::remove_dir_all(root);result
 }
 
+#[cfg(test)]
 pub fn list_snapshots() -> Result<Vec<RemoteFile>,String> {
     let folder = ensure_folder()?;
     let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(60)).redirect(reqwest::redirect::Policy::none()).build().map_err(|_|"HTTP setup failed")?;
@@ -272,6 +691,7 @@ pub fn list_snapshots() -> Result<Vec<RemoteFile>,String> {
 }
 
 /// Trash only the selected manifest; audio may be shared and is never deleted here.
+#[cfg(test)]
 pub fn trash_snapshot(id:&str)->Result<(),String>{
     if !list_snapshots()?.iter().any(|file|file.id==id){return Err("Snapshot not found in GigaAM Drive folder".into());}
     let client=reqwest::blocking::Client::builder().timeout(Duration::from_secs(60)).redirect(reqwest::redirect::Policy::none()).build().map_err(|_|"HTTP setup failed")?;
@@ -279,6 +699,7 @@ pub fn trash_snapshot(id:&str)->Result<(),String>{
     trash_snapshot_api(&client,&token,id,"https://www.googleapis.com/drive/v3/files")
 }
 
+#[cfg(test)]
 fn trash_snapshot_api(client:&reqwest::blocking::Client,token:&str,id:&str,base:&str)->Result<(),String>{
     if id.is_empty() || !id.bytes().all(|c|c.is_ascii_alphanumeric() || c==b'_' || c==b'-'){return Err("Invalid snapshot ID".into());}
     let endpoint=format!("{base}/{id}");
@@ -287,6 +708,7 @@ fn trash_snapshot_api(client:&reqwest::blocking::Client,token:&str,id:&str,base:
     Ok(())
 }
 
+#[cfg(test)]
 fn list_snapshot_pages(client:&reqwest::blocking::Client,token:&str,folder:&str,base:&str)->Result<Vec<RemoteFile>,String>{
     let mut files = Vec::new(); let mut next = String::new();
     let mut seen=std::collections::HashSet::new();
@@ -307,9 +729,11 @@ fn list_snapshot_pages(client:&reqwest::blocking::Client,token:&str,folder:&str,
     Ok(files)
 }
 
+#[cfg(test)]
 pub fn download_file(id:&str, destination:&std::path::Path, max_bytes:u64) -> Result<(),String> {
     download_file_with_progress(id,destination,max_bytes,|_,_|{})
 }
+#[cfg(test)]
 pub fn download_file_with_progress(id:&str, destination:&std::path::Path, max_bytes:u64, progress:impl FnMut(u64,Option<u64>)) -> Result<(),String> {
     if id.is_empty() || !id.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_'||c==b'-'){return Err("Invalid Drive file ID".into());}
     let client=reqwest::blocking::Client::builder().timeout(Duration::from_secs(600)).redirect(reqwest::redirect::Policy::none()).build().map_err(|_|"HTTP setup failed")?;
@@ -341,6 +765,7 @@ fn store_download_with_progress(mut response:impl Read,destination:&std::path::P
     if result.is_err(){let _=std::fs::remove_file(staged);}result
 }
 
+#[cfg(test)]
 pub fn validate_merge_selection(original:&str,parents:&[String],branches:&[SnapshotBranch])->Result<(),String>{
     let unique:std::collections::HashSet<_>=parents.iter().collect();
     if parents.len()<2||parents.len()>32||unique.len()!=parents.len(){return Err("Select at least two distinct current revisions".into());}
@@ -410,6 +835,300 @@ pub fn disconnect() -> Result<(),String> {
 }
 
 #[cfg(test)] mod tests {
+    #[test]
+    fn mirror_replaces_existing_file_by_id() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let session = format!("{base}/session");
+        let server = std::thread::spawn(move || {
+            let key = format!("file-{}", "a".repeat(64));
+            let inventory = serde_json::json!({"files": [
+                {"id":"personal"},
+                {"id":"current", "appProperties":{"gigaamSnapshot":key}}
+            ]}).to_string();
+            for (expected, response) in [("GET /drive/v3/files?", inventory.as_str()), ("PATCH /upload/drive/v3/files/current?", ""), ("PUT /session ", r#"{"id":"current"}"#), ("GET /drive/v3/files/current?alt=media", "payload")] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                let mut reader = BufReader::new(&stream);
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with(expected), "{line}");
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() { break; }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                if expected.starts_with("PUT") { assert_eq!(body, b"payload"); }
+                let location = if expected.starts_with("PATCH") { format!("Location: {session}\r\n") } else { String::new() };
+                write!(stream, "HTTP/1.1 200 OK\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+            }
+        });
+        let client = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(5)).build().unwrap();
+        let path = std::env::temp_dir().join(format!("mirror-test-{}", crate::new_id()));
+        std::fs::write(&path, b"payload").unwrap();
+        assert_eq!(super::write_mirror_file(&client, "token", &base, "root", "file-new", "gigaam.sqlite3", &path).unwrap(), "current");
+        std::fs::remove_file(path).unwrap();
+        server.join().unwrap();
+    }
+    #[test]
+    fn interrupted_library_upload_reuses_completed_block_before_publication() {
+        use super::upload_library_manifest_at;
+        use crate::backup_blocks::{store_file, LibraryFile, LibraryManifest};
+        use std::{fs, io::{BufRead, BufReader, Read, Write}, net::TcpListener, time::Duration};
+
+        let root = std::env::temp_dir().join(format!("library-upload-{}", crate::new_id()));
+        fs::create_dir(&root).unwrap();
+        let source = root.join("source");
+        let blocks = root.join("blocks");
+        let db = rusqlite::Connection::open(&source).unwrap();
+        db.execute_batch("CREATE TABLE notes(text TEXT); INSERT INTO notes VALUES ('first'); CREATE TABLE metadata(data BLOB); INSERT INTO metadata VALUES (zeroblob(3145728));").unwrap();
+        let snapshot = root.join("snapshot");
+        crate::backup_blocks::snapshot_sqlite(&db, &snapshot).unwrap();
+        let before = store_file(&snapshot, &blocks).unwrap();
+        db.execute("UPDATE notes SET text='later'", []).unwrap();
+        fs::remove_file(&snapshot).unwrap();
+        crate::backup_blocks::snapshot_sqlite(&db, &snapshot).unwrap();
+        drop(db);
+        let contents = store_file(&snapshot, &blocks).unwrap();
+        let missing: Vec<_> = contents.blocks.iter().filter(|hash| !before.blocks.contains(hash)).collect();
+        assert_eq!(missing.len(), 1);
+        let hash = missing[0].clone();
+        let edited_block = fs::read(blocks.join(&hash)).unwrap();
+        assert_eq!(edited_block.len(), crate::backup_blocks::BLOCK_SIZE);
+        let manifest_hashes = contents.blocks.clone();
+        let manifest = LibraryManifest { version: 1, files: vec![LibraryFile { path: "gigaam.sqlite3".into(), contents }] };
+        let manifest_bytes = serde_json::to_string(&manifest).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server_base = base.clone();
+        let server = std::thread::spawn(move || {
+            let present = format!(r#"{{"files":[{{"sha256Checksum":"{hash}"}}]}}"#);
+            let mut steps = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let unique: Vec<_> = manifest_hashes.iter().filter(|item| seen.insert(*item)).collect();
+            let split = unique.iter().position(|item| **item == hash).unwrap();
+            let unchanged = unique.into_iter().filter(|other| *other != &hash);
+            let replies: Vec<_> = unchanged.clone().map(|hash| format!(r#"{{"files":[{{"sha256Checksum":"{hash}"}}]}}"#)).collect();
+            let lookups: Vec<_> = unchanged.into_iter().zip(&replies).collect();
+
+            for (_, reply) in &lookups[..split] { steps.push(("GET /drive/v3/files?", "", reply.as_str(), "")); }
+            steps.extend([
+                ("GET /drive/v3/files?", "", r#"{"files":[]}"#, ""),
+                ("GET /drive/v3/files?", "", r#"{"files":[]}"#, ""),
+                ("POST /upload/drive/v3/files?", "", "", "/block-session"),
+                ("PUT /block-session", "", "", "disconnect"),
+            ]);
+            for (_, reply) in &lookups[..split] { steps.push(("GET /drive/v3/files?", "", reply.as_str(), "")); }
+            steps.push(("GET /drive/v3/files?", "", present.as_str(), ""));
+            for (_, reply) in &lookups[split..] { steps.push(("GET /drive/v3/files?", "", reply.as_str(), "")); }
+            steps.extend([
+                ("GET /drive/v3/files?", "", r#"{"files":[]}"#, ""),
+                ("POST /upload/drive/v3/files?", "", "", "/manifest-session"),
+                ("PUT /manifest-session", manifest_bytes.as_str(), r#"{"id":"manifest"}"#, ""),
+                ("GET /drive/v3/files/manifest?alt=media", "", manifest_bytes.as_str(), ""),
+                ("PATCH /drive/v3/files/folder?", r#"{"appProperties":{"currentLibraryManifest":"manifest"}}"#, r#"{"appProperties":{"currentLibraryManifest":"manifest"}}"#, ""),
+            ]);
+            for (request, expected, response, action) in steps {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with(request), "unexpected request: {line}");
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                if !expected.is_empty() { assert_eq!(body, expected.as_bytes()); }
+                if action == "disconnect" {
+                    assert_eq!(body, edited_block);
+                    println!("SQLite edit HTTP upload: {} block bytes", body.len());
+                    continue;
+                }
+                let location = if action.is_empty() { String::new() } else { format!("Location: {server_base}{action}\r\n") };
+                write!(socket, "HTTP/1.1 200 OK\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+            }
+        });
+        let upload = |events: &mut Vec<(String, u64, u64)>| {
+            let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+            upload_library_manifest_at(&client, "mock-token", &base, "folder", &manifest, &blocks, &root,
+                &mut |path, done, total| events.push((path.to_owned(), done, total)))
+        };
+        let mut events = Vec::new();
+        assert!(upload(&mut events).is_err());
+        assert!(!events.iter().any(|(path, _, _)| path == "library.json"));
+        events.clear();
+        assert_eq!(upload(&mut events).unwrap(), "manifest");
+        assert_eq!(events.last(), Some(&("library.json".into(), 1, 1)));
+        server.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn partial_library_restore_downloads_only_missing_block() {
+        use crate::backup_blocks::{store_file, LibraryFile, LibraryManifest, stage_library_restore_with_fetch};
+        use super::download_library_block;
+        use std::{fs, io::{BufRead, BufReader, Write}, net::TcpListener, time::Duration};
+
+        let root = std::env::temp_dir().join(format!("library-drive-{}", crate::new_id()));
+        let local = root.join("local");
+        let blocks = root.join("blocks");
+        fs::create_dir_all(&local).unwrap();
+        let db = local.join("gigaam.sqlite3");
+        rusqlite::Connection::open(&db).unwrap().execute_batch("CREATE TABLE transcriptions (id TEXT, source_path TEXT, audio_path TEXT)").unwrap();
+        let database = store_file(&db, &blocks).unwrap();
+        fs::remove_file(blocks.join(&database.blocks[0])).unwrap();
+        let media = root.join("media");
+        fs::write(&media, b"missing media").unwrap();
+        let contents = store_file(&media, &blocks).unwrap();
+        let hash = contents.blocks[0].clone();
+        fs::remove_file(blocks.join(&hash)).unwrap();
+        let manifest = LibraryManifest { version: 1, files: vec![
+            LibraryFile { path: "gigaam.sqlite3".into(), contents: database },
+            LibraryFile { path: "media".into(), contents },
+        ]};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (path, body) in [("/drive/v3/files?", r#"{"files":[{"id":"block-id"}]}"#), ("/drive/v3/files/block-id?alt=media", "missing media")] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with(&format!("GET {path}")));
+                if path.ends_with('?') { assert!(line.contains(&hash)); }
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+                }
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+        let staging = root.join("staging");
+        let reused = stage_library_restore_with_fetch(&manifest, &blocks, &staging, Some(&local), |hash, size| {
+            download_library_block(&client, "mock-token", &base, "folder", &blocks, hash, size)
+        }).unwrap();
+        assert_eq!(reused, fs::metadata(&db).unwrap().len());
+        assert_eq!(fs::read(staging.join("media")).unwrap(), b"missing media");
+        server.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn reads_current_library_manifest_and_rejects_corrupt_payload() {
+        use super::read_current_library_manifest;
+        use sha2::{Digest, Sha256};
+        use std::{io::{BufRead, BufReader, Write}, net::TcpListener, time::Duration};
+
+        let manifest = r#"{"version":1,"files":[]}"#;
+        for payload in [manifest, r#"{"version":2,"files":[]}"#] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let metadata = serde_json::json!({
+                "parents": ["folder"], "trashed": false,
+                "appProperties": {"gigaamSnapshot": format!("manifest-{:x}", Sha256::digest(manifest))}
+            });
+            let server = std::thread::spawn(move || {
+                for (path, body) in [
+                    ("folder?fields=appProperties", r#"{"appProperties":{"currentLibraryManifest":"current"}}"#.to_owned()),
+                    ("current?fields=parents,appProperties,trashed", metadata.to_string()),
+                    ("current?alt=media", payload.to_owned()),
+                ] {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    assert!(line.starts_with(&format!("GET /drive/v3/files/{path} ")));
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+                    }
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                }
+            });
+            let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+            let result = read_current_library_manifest(&client, "mock-token", &base, "folder");
+            if payload == manifest {
+                assert_eq!(result.unwrap()["version"], 1);
+            } else {
+                assert_eq!(result.unwrap_err(), "Library manifest checksum mismatch");
+            }
+            server.join().unwrap();
+        }
+    }
+    #[test]
+    fn library_pointer_updates_only_the_dedicated_folder_property() {
+        use super::set_current_library_manifest;
+        use std::{io::{BufRead, BufReader, Read, Write}, net::TcpListener, time::Duration};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("PATCH /drive/v3/files/backup-folder?fields=appProperties "));
+            let mut length = None;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            let mut body = vec![0; length.unwrap()];
+            reader.read_exact(&mut body).unwrap();
+            let expected = serde_json::json!({"appProperties": {"currentLibraryManifest": "manifest-id"}});
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), expected);
+            let response = expected.to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+        });
+        let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+        set_current_library_manifest(&client, "mock-token", &base, "backup-folder", "manifest-id").unwrap();
+        server.join().unwrap();
+    }
+    #[test]
+    fn library_block_already_on_drive_needs_no_transfer() {
+        use super::upload_library_block;
+        use std::{io::Write, net::TcpListener, time::Duration};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hash = "a".repeat(64);
+        let remote_hash = hash.clone();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = String::new();
+            let mut reader = std::io::BufReader::new(&mut socket);
+            use std::io::BufRead;
+            reader.read_line(&mut request).unwrap();
+            assert!(request.starts_with("GET /drive/v3/files?"));
+            assert!(request.contains(&format!("block-{remote_hash}")));
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+            }
+            let body = serde_json::json!({"files": [{"sha256Checksum": remote_hash}]}).to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+        upload_library_block(&client, "mock-token", &base, "folder", std::path::Path::new("unused"), &hash).unwrap();
+        server.join().unwrap();
+    }
     #[test]
     fn upload_progress_reports_bytes_read_not_remote_acknowledgement() {
         use std::io::Read;
