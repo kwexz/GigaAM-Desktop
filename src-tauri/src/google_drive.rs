@@ -168,7 +168,7 @@ fn is_library_backup_key(key: &str) -> bool {
 }
 
 fn write_mirror_file(client: &reqwest::blocking::Client, token: &str, base: &str, parent: &str,
-    key: &str, name: &str, source: &std::path::Path) -> Result<String, String> {
+    key: &str, name: &str, source: &std::path::Path, workspace: Option<&std::path::Path>) -> Result<String, String> {
     let escaped = name.replace('\\', "\\\\").replace('\'', "\\'");
     let mut endpoint = url::Url::parse(&format!("{base}/drive/v3/files")).map_err(|_| "Invalid Drive endpoint")?;
     endpoint.query_pairs_mut().extend_pairs([
@@ -187,6 +187,13 @@ fn write_mirror_file(client: &reqwest::blocking::Client, token: &str, base: &str
         let pairs: Vec<_> = endpoint.query_pairs().into_owned().filter(|(key, _)| key != "pageToken").collect();
         endpoint.query_pairs_mut().clear().extend_pairs(pairs).append_pair("pageToken", next);
     };
+    let size = std::fs::metadata(source).map_err(|_| "Backup source unavailable")?.len();
+    if let Some(workspace) = workspace.filter(|_| size > DRIVE_CHUNK_SIZE) {
+        let target = id.as_deref().unwrap_or_default();
+        let identity = format!("{parent}\n{name}\n{key}\n{size}\n{target}");
+        let session = workspace.join(format!("upload-{:x}.session", Sha256::digest(identity.as_bytes())));
+        return resume_large_upload(client, token, parent, key, name, source, base, id.as_deref(), size, &session);
+    }
     upload_snapshot_content(client, token, parent, key, name, source, base, std::sync::Arc::new(|_, _, _| {}), id.as_deref())
 }
 
@@ -229,7 +236,7 @@ pub(crate) fn upload_whole_library(manifest: &crate::backup_files::Manifest, wor
         if lookup_whole_file(&client, &token, base, &parent, &key, &file.sha256, file.size)?.is_none() {
             if !file.matches(source).map_err(|error| error.to_string())? { return Err("Local backup file checksum mismatch".into()); }
             let name = backup_drive_filename(&file.path);
-            let id = write_mirror_file(&client, &token, base, &parent, &key, &name, source)?;
+            let id = write_mirror_file(&client, &token, base, &parent, &key, &name, source, Some(workspace))?;
             let response = client.get(format!("{base}/drive/v3/files/{id}?fields=size,sha256Checksum"))
                 .bearer_auth(&token).send().map_err(|_| "Backup checksum unavailable")?;
             if !response.status().is_success() { return Err(drive_error(response.status(), "Backup checksum unavailable")); }
@@ -248,7 +255,7 @@ pub(crate) fn upload_whole_library(manifest: &crate::backup_files::Manifest, wor
     let key = format!("manifest-{hash}");
     let id = match lookup_whole_file(&client, &token, base, &folder, &key, &hash, size)? {
         Some(id) => id,
-        None => write_mirror_file(&client, &token, base, &folder, &key, "library.json", &path)?,
+        None => write_mirror_file(&client, &token, base, &folder, &key, "library.json", &path, None)?,
     };
     set_current_library_manifest(&client, &token, base, &folder, &id)?;
     progress("library.json", 1, 1);
@@ -541,8 +548,89 @@ fn upload_snapshot_api_progress(client:&reqwest::blocking::Client,token:&str,fol
     upload_snapshot_content(client, token, folder, key, name, path, base, progress, None)
 }
 
-fn upload_snapshot_content(client: &reqwest::blocking::Client, token: &str, folder: &str, key: &str, name: &str, path: &std::path::Path, base: &str, progress: std::sync::Arc<dyn Fn(&str,u64,u64)+Send+Sync>, replace_id: Option<&str>) -> Result<String,String> {
-    let size = std::fs::metadata(path).map_err(|_| "Backup source unavailable")?.len();
+const DRIVE_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
+
+fn resume_large_upload(
+    client: &reqwest::blocking::Client, token: &str, folder: &str, key: &str, name: &str,
+    source: &std::path::Path, base: &str, replace_id: Option<&str>, size: u64,
+    checkpoint: &std::path::Path,
+) -> Result<String, String> {
+    use std::io::{Seek, SeekFrom};
+
+    let mut offset = 0;
+    let mut session = match std::fs::read_to_string(checkpoint) {
+        Ok(location) => {
+            let location = upload_session_url(&location, base)?;
+            let response = client.put(location.clone()).bearer_auth(token)
+                .header("Content-Range", format!("bytes */{size}"))
+                .header("Content-Length", 0).send().map_err(|_| "Drive upload status unavailable")?;
+            match response.status().as_u16() {
+                404 | 410 => {
+                    std::fs::remove_file(checkpoint).map_err(|_| "Could not clear expired upload session")?;
+                    None
+                }
+                308 => {
+                    offset = confirmed_upload_offset(&response, size)?;
+                    Some(location)
+                }
+                200 | 201 => return completed_upload_id(response, replace_id),
+                _ => return Err(drive_error(response.status(), "Drive upload status failed")),
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err("Could not read saved upload session".into()),
+    };
+    if session.is_none() {
+        let location = start_upload_session(client, token, folder, key, name, base, replace_id, size)?;
+        let temporary = checkpoint.with_extension("tmp");
+        let mut file = std::fs::File::create(&temporary).map_err(|_| "Could not save upload session")?;
+        file.write_all(location.as_str().as_bytes()).and_then(|_| file.sync_all())
+            .map_err(|_| "Could not save upload session")?;
+        drop(file);
+        std::fs::rename(temporary, checkpoint).map_err(|_| "Could not publish upload session")?;
+        session = Some(location);
+    }
+    let location = session.unwrap();
+    let mut file = std::fs::File::open(source).map_err(|_| "Backup source unavailable")?;
+    loop {
+        let length = DRIVE_CHUNK_SIZE.min(size - offset);
+        let end = offset + length - 1;
+        file.seek(SeekFrom::Start(offset)).map_err(|_| "Could not seek to Drive upload offset")?;
+        let chunk = file.try_clone().map_err(|_| "Could not open Drive upload chunk")?.take(length);
+        let response = client.put(location.clone()).bearer_auth(token)
+            .header("Content-Type", "application/octet-stream")
+            .header("Content-Range", format!("bytes {offset}-{end}/{size}"))
+            .header("Content-Length", length)
+            .body(reqwest::blocking::Body::sized(chunk, length))
+            .send().map_err(|_| "Drive upload interrupted; upload session retained")?;
+        match response.status().as_u16() {
+            200 | 201 if end + 1 == size => return completed_upload_id(response, replace_id),
+            308 => {
+                let next = confirmed_upload_offset(&response, size)?;
+                if next <= offset || next > end + 1 { return Err("Invalid Drive upload progress".into()); }
+                offset = next;
+            }
+            _ => return Err(drive_error(response.status(), "Drive chunk upload failed")),
+        }
+    }
+}
+
+fn confirmed_upload_offset(response: &reqwest::blocking::Response, size: u64) -> Result<u64, String> {
+    let Some(range) = response.headers().get(reqwest::header::RANGE) else { return Ok(0); };
+    range.to_str().ok().and_then(|range| range.strip_prefix("bytes=0-"))
+        .and_then(|end| end.parse::<u64>().ok()).and_then(|end| end.checked_add(1))
+        .filter(|offset| *offset < size).ok_or_else(|| "Invalid Drive upload range".into())
+}
+
+fn completed_upload_id(response: reqwest::blocking::Response, expected: Option<&str>) -> Result<String, String> {
+    let result: serde_json::Value = serde_json::from_reader(response).map_err(|_| "Invalid upload response")?;
+    let id = result["id"].as_str().filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)))
+        .ok_or("Uploaded file ID missing or invalid")?;
+    if expected.is_some_and(|expected| expected != id) { return Err("Drive returned a different file ID".into()); }
+    Ok(id.to_owned())
+}
+
+fn start_upload_session(client: &reqwest::blocking::Client, token: &str, folder: &str, key: &str, name: &str, base: &str, replace_id: Option<&str>, size: u64) -> Result<url::Url, String> {
     let mut metadata = serde_json::json!({"name":name,"appProperties":{"gigaamSnapshot":key}});
     let response = if let Some(id) = replace_id {
         client.patch(format!("{base}/upload/drive/v3/files/{id}?uploadType=resumable&fields=id,size"))
@@ -555,7 +643,21 @@ fn upload_snapshot_content(client: &reqwest::blocking::Client, token: &str, fold
     };
     if !response.status().is_success() { return Err(drive_error(response.status(),"Drive rejected upload initialization")); }
     let location = response.headers().get(reqwest::header::LOCATION).and_then(|value| value.to_str().ok()).ok_or("Drive upload URL missing")?;
-    let location = if cfg!(test)&&base.starts_with("http://127.0.0.1:"){let url=url::Url::parse(location).map_err(|_|"Invalid test session")?;if url.origin()!=url::Url::parse(base).unwrap().origin(){return Err("Untrusted test session".into());}url}else{validate_upload_destination(location)?};
+    upload_session_url(location, base)
+}
+
+fn upload_session_url(location: &str, base: &str) -> Result<url::Url, String> {
+    if cfg!(test) && base.starts_with("http://127.0.0.1:") {
+        let url = url::Url::parse(location).map_err(|_| "Invalid test session")?;
+        if url.origin() != url::Url::parse(base).unwrap().origin() { return Err("Untrusted test session".into()); }
+        return Ok(url);
+    }
+    validate_upload_destination(location)
+}
+
+fn upload_snapshot_content(client: &reqwest::blocking::Client, token: &str, folder: &str, key: &str, name: &str, path: &std::path::Path, base: &str, progress: std::sync::Arc<dyn Fn(&str,u64,u64)+Send+Sync>, replace_id: Option<&str>) -> Result<String,String> {
+    let size = std::fs::metadata(path).map_err(|_| "Backup source unavailable")?.len();
+    let location = start_upload_session(client, token, folder, key, name, base, replace_id, size)?;
     let response = put_upload_body_progress(&client,location,&token,path,size,progress.clone())?;
     if !response.status().is_success() { return Err(drive_error(response.status(),"Drive upload failed; local backup retained")); }
     let result: serde_json::Value = serde_json::from_str(&response.text().map_err(|_| "Upload response unavailable")?).map_err(|_| "Invalid upload response")?;
@@ -836,6 +938,53 @@ pub fn disconnect() -> Result<(),String> {
 
 #[cfg(test)] mod tests {
     #[test]
+    fn large_upload_resumes_from_drive_confirmed_byte() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let offset = super::DRIVE_CHUNK_SIZE;
+        let size = offset + 3;
+        let server = std::thread::spawn(move || {
+            for (range, payload, reply) in [
+                (format!("bytes */{size}"), &b""[..], format!("308 Resume Incomplete\r\nRange: bytes=0-{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", offset - 1)),
+                (format!("bytes {offset}-{}/{size}", size - 1), &b"end"[..], "200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"id\":\"file\"}".to_owned()),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("PUT /session "));
+                let mut actual_range = String::new();
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() { break; }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-range:") {
+                        actual_range = value.trim().to_owned();
+                    }
+                }
+                assert_eq!(actual_range, range);
+                let mut body = vec![0; payload.len()];
+                reader.read_exact(&mut body).unwrap();
+                assert_eq!(body, payload);
+                write!(stream, "HTTP/1.1 {reply}").unwrap();
+            }
+        });
+        let source = std::env::temp_dir().join(format!("resume-test-{}", crate::new_id()));
+        let checkpoint = source.with_extension("session");
+        let mut bytes = vec![0; offset as usize];
+        bytes.extend_from_slice(b"end");
+        std::fs::write(&source, bytes).unwrap();
+        std::fs::write(&checkpoint, format!("{base}/session")).unwrap();
+        let client = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        let result = super::resume_large_upload(&client, "token", "root", "key", "audio.ogg", &source, &base, Some("file"), size, &checkpoint);
+        std::fs::remove_file(source).unwrap();
+        std::fs::remove_file(checkpoint).unwrap();
+        assert_eq!(result.unwrap(), "file");
+        server.join().unwrap();
+    }
+    #[test]
     fn mirror_replaces_existing_file_by_id() {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -872,7 +1021,7 @@ pub fn disconnect() -> Result<(),String> {
         let client = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(5)).build().unwrap();
         let path = std::env::temp_dir().join(format!("mirror-test-{}", crate::new_id()));
         std::fs::write(&path, b"payload").unwrap();
-        assert_eq!(super::write_mirror_file(&client, "token", &base, "root", "file-new", "gigaam.sqlite3", &path).unwrap(), "current");
+        assert_eq!(super::write_mirror_file(&client, "token", &base, "root", "file-new", "gigaam.sqlite3", &path, None).unwrap(), "current");
         std::fs::remove_file(path).unwrap();
         server.join().unwrap();
     }
