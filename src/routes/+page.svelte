@@ -93,7 +93,6 @@
 	let summaryModel = $state('');
 	let summaryApiKey = $state('');
 	let summaryApiModels = $state<string[]>([]);
-	let summaryModelSearch = $state('');
 	let summarySettingsOpen = $state(false);
 	let modelDirectory = $state('');
 	let settingsTab = $state<'recognition' | 'summary'>('recognition');
@@ -469,6 +468,27 @@
 	let streamInstalled = $state(false);
 	$effect(() => { localStorage.setItem('gigaam-streaming', String(streaming)); });
 	let streamDraft = $state<[string, [string, string]] | null>(null);
+	let transcriptPane = $state<HTMLElement>();
+	let followTranscript = true;
+	let followedRecording = '';
+	function trackTranscriptScroll(event: Event) {
+		if (summaryMode || commentsMode) return;
+		const pane = event.currentTarget as HTMLElement;
+		followTranscript = pane.scrollHeight - pane.clientHeight - pane.scrollTop <= 12;
+	}
+	$effect(() => {
+		const id = selected?.id ?? '';
+		if (id !== followedRecording) {
+			followedRecording = id;
+			followTranscript = true;
+		}
+		const pane = transcriptPane;
+		if (!pane || summaryMode || commentsMode || !(recording || selected?.status === 'transcribing')) return;
+		// Both final phrases and new lines in the current draft can grow the transcript.
+		segments;
+		streamDraft;
+		if (followTranscript) pane.scrollTop = pane.scrollHeight;
+	});
 	async function installStreaming() {
 		if (streamInstalled || streamInstalling) return;
 		streamInstalling = true;
@@ -1336,14 +1356,26 @@
 					{/if}
 				</div>
 				{#if modelDirectory}<p class="model-location">{locale === 'ru' ? 'Папка модели GigaAM' : 'GigaAM model folder'}: <code>{modelDirectory}</code></p>{/if}
-{:else}<div class="summary-settings"><label>{locale === 'ru' ? 'Источник' : 'Provider'}<Dropdown variant="select" label={locale === 'ru' ? 'Источник суммаризации' : 'Summary source'} value={summarySource} items={[{value:'ollama',label:'Ollama · local'},{value:'gguf',label:'GGUF · local'},{value:'api',label:'OpenAI-compatible API'}]} onchange={(value) => { summarySource = value; saveSettings(); if (value === 'ollama') void refreshOllamaModels(); }} /></label>
-{#if summarySource === 'ollama'}<div class="summary-settings-row"><label>{locale === 'ru' ? 'Модель Ollama' : 'Ollama model'}<input type="search" bind:value={summaryModelSearch} placeholder={locale === 'ru' ? 'Поиск модели' : 'Search models'} /><Dropdown variant="select" label={locale === 'ru' ? 'Модель Ollama' : 'Ollama model'} value={ollamaModel} items={[...new Set([ollamaModel,...ollamaModels.filter((model) => model.toLowerCase().includes(summaryModelSearch.toLowerCase()))])].filter(Boolean).map((model) => ({value:model,label:model}))} onchange={(value) => { ollamaModel = value; saveSettings(); }} /></label><button class="ghost" onclick={() => void refreshOllamaModels()}>{locale === 'ru' ? 'Обновить' : 'Refresh'}</button></div>{/if}
-{#if summarySource === 'gguf'}<div class="summary-settings-row"><label>{locale === 'ru' ? 'Файл модели' : 'Model file'}<input readonly value={ggufPath} placeholder=".gguf" /></label><button class="ghost" onclick={() => void pickGguf()}>{locale === 'ru' ? 'Выбрать' : 'Choose'}</button></div><div class="summary-settings-row"><span>{locale === 'ru' ? 'Локальный движок llama.cpp' : 'Local llama.cpp engine'}</span><button class="ghost" disabled={runtimeInstalling} onclick={() => void installGgufRuntime()}>{locale === 'ru' ? 'Установить runtime' : 'Install runtime'}</button></div><small>{locale === 'ru' ? 'Runtime запускает выбранную GGUF-модель локально; устанавливается отдельно и не нужен для Ollama.' : 'The runtime runs the chosen GGUF model locally; it is not needed for Ollama.'}</small>{#if managedGgufPath}<div class="summary-settings-row"><span>{locale === 'ru' ? 'Qwen3-4B установлена' : 'Qwen3-4B installed'}</span><button class="ghost" onclick={() => { ggufPath = managedGgufPath ?? ''; saveSettings(); }}>{locale === 'ru' ? 'Выбрать' : 'Use'}</button></div>{:else}<button class="ghost" disabled={runtimeInstalling} onclick={() => void downloadGgufModel()}>{locale === 'ru' ? 'Скачать Qwen3-4B · 2,5 ГБ' : 'Download Qwen3-4B · 2.5 GB'}</button>{/if}{#if modelProgress}<div role="status"><progress max={modelProgress.total} value={modelProgress.downloaded}></progress> {Math.floor(100 * modelProgress.downloaded / modelProgress.total)}%</div>{/if}{/if}
-{#if summarySource === 'api'}<label>API URL<input value={summaryEndpoint} onchange={(event) => { summaryEndpoint = event.currentTarget.value; saveSettings(); }} /></label><label>API key<input type="password" autocomplete="off" bind:value={summaryApiKey} onchange={(event) => { summaryApiKey = event.currentTarget.value; void saveApiKey(); }} placeholder={locale === 'ru' ? 'Сохранённый ключ используется, если поле пустое' : 'Leave blank to use saved key'} /></label><button class="ghost" disabled={summaryApiChecking} onclick={() => void checkSummaryApi()}>{locale === 'ru' ? 'Проверить подключение и получить модели' : 'Check connection and load models'}</button><label>{locale === 'ru' ? 'Модель' : 'Model'}<input type="search" bind:value={summaryModelSearch} placeholder={locale === 'ru' ? 'Поиск модели' : 'Search models'} /><Dropdown variant="select" label={locale === 'ru' ? 'Модель API' : 'API model'} value={summaryModel} items={[{value:'',label:locale === 'ru' ? 'Выберите модель' : 'Choose a model'}, ...[...new Set([summaryModel,...summaryApiModels.filter((model) => model.toLowerCase().includes(summaryModelSearch.toLowerCase()))])].filter(Boolean).map((model) => ({value:model,label:model}))]} onchange={(value) => { summaryModel = value; saveSettings(); }} /></label><small>{locale === 'ru' ? 'Текст будет отправлен на указанный сервер. Ключ сохраняется в системном хранилище.' : 'The transcript is sent to the selected server. The key is stored in the system credential store.'}</small>{/if}</div>{/if}</div></main>{:else if !driveBrowserOpen}<main ondragover={(event) => { if (browserMode) event.preventDefault(); }} ondrop={(event) => void dropBrowserFiles(event)}>
+{:else}
+				<div class="settings-list">
+					{@render settingRow(locale === 'ru' ? 'Источник' : 'Provider', locale === 'ru' ? 'Где выполняется суммаризация.' : 'Where summaries are generated.', '', summaryProviderControl)}
+					{#if summarySource === 'ollama'}
+						{@render settingRow('Ollama', locale === 'ru' ? 'Выберите модель из локального Ollama.' : 'Choose a model from local Ollama.', '', ollamaControl)}
+					{:else if summarySource === 'gguf'}
+						{@render settingRow(locale === 'ru' ? 'Файл модели' : 'Model file', locale === 'ru' ? 'Локальные веса в формате GGUF.' : 'Local weights in GGUF format.', '', ggufControl)}
+						{@render settingRow('llama.cpp', locale === 'ru' ? 'Движок для запуска GGUF.' : 'Runtime for GGUF models.', '', runtimeControl)}
+						{@render settingRow('Qwen3-4B', locale === 'ru' ? 'Рекомендуемая локальная модель.' : 'Suggested local model.', managedGgufPath ? (locale === 'ru' ? 'Установлена' : 'Installed') : '2,5 ГБ', managedControl)}
+					{:else}
+						{@render settingRow('API URL', locale === 'ru' ? 'Сервер, на который отправляется текст.' : 'Server that receives the transcript.', '', endpointControl)}
+						{@render settingRow('API key', locale === 'ru' ? 'Хранится в системном хранилище.' : 'Stored in the system credential store.', '', keyControl)}
+						{@render settingRow(locale === 'ru' ? 'Модель API' : 'API model', locale === 'ru' ? 'Загрузите список моделей с сервера.' : 'Load the model list from the server.', '', apiModelControl)}
+					{/if}
+				</div>
+			{/if}</div></main>{:else if !driveBrowserOpen}<main ondragover={(event) => { if (browserMode) event.preventDefault(); }} ondrop={(event) => void dropBrowserFiles(event)}>
 		{#if recording}<div class="live-strip"><strong>REC</strong><span>{new Date(Math.max(0, paused ? pausedElapsed : uiNow - liveStarted)).toISOString().slice(11,19)}</span>{#if paused}<span class="pause-blink">{locale === 'ru' ? 'Пауза' : 'Paused'}</span>{/if}{#if !modelReady}<span>{locale === 'ru' ? 'Загрузка модели…' : 'Loading model…'}</span>{:else}<span>MIC <i style={`--level:${Math.min(1,micLevel*4)}`}></i></span><span>SYS <i style={`--level:${Math.min(1,systemLevel*4)}`}></i></span>{/if}</div>{/if}
 		{#if selected}
 			<div class="document-head"><div class="document-title">{#if editingNameId === selected.id && editingNamePlace === 'header'}<input class="title-rename rename-input" data-place="header" bind:value={editingName} onkeydown={(event) => { if (event.key === 'Enter') void commitRename(); if (event.key === 'Escape') { editingNameId = ''; editingNamePlace = ''; } }} onblur={() => void commitRename()} />{:else}<h1><button class="title-button" onclick={() => beginRename(selected, 'header')} title={locale === 'ru' ? 'Переименовать' : 'Rename'}>{selected.source_filename}</button></h1>{/if}</div><div class="document-meta"><p><span>{selected.status === 'completed' ? duration(selected.duration_seconds) : `${statuses[locale][selected.status]}${selected.total_chunks ? ` · ${selected.completed_chunks} / ${selected.total_chunks}` : ''}`}{friendlyError(selected) ? ` · ${friendlyError(selected)}` : ''}</span>{#if selectedPath}<button class="path-link" title={locale === 'ru' ? 'Показать файл' : 'Show file'} onclick={() => void reveal(selectedPath)}>{selectedPath}</button>{/if}</p></div>{#if selected.status !== 'completed' && selected.total_chunks}<progress class="transcribe-progress" max={selected.total_chunks} value={selected.completed_chunks}></progress>{:else if audioSrc}<div class="player-row">{#key audioSrc}<audio bind:this={audio} src={browserMode ? audioSrc : convertFileSrc(audioSrc)} ontimeupdate={() => playhead = audio?.currentTime ?? 0} onloadedmetadata={updatePlaybackDuration} ondurationchange={updatePlaybackDuration} onplay={() => audioPaused = false} onpause={() => audioPaused = true} onerror={audioFailed} controls></audio>{/key}{#if mixing}<span class="mix-hint">{locale === 'ru' ? 'Готовим общий звук…' : 'Preparing mixed audio…'}</span>{/if}</div>{/if}</div>
-			<section class="transcript" class:summary-editing={summaryMode || commentsMode}>
+			<section class="transcript" bind:this={transcriptPane} onscroll={trackTranscriptScroll} class:summary-editing={summaryMode || commentsMode}>
 				{#if commentsMode}
 					<h2>{locale === 'ru' ? 'Комментарии' : 'Comments'}</h2>
 					{#if commentsFor === selected.id}
@@ -1444,9 +1476,49 @@
 	</div>
 {/snippet}
 
+{#snippet summaryProviderControl()}
+	<Dropdown variant="select" label={locale === 'ru' ? 'Источник суммаризации' : 'Summary source'} value={summarySource}
+		items={[{value:'ollama',label:'Ollama · local'}, {value:'gguf',label:'GGUF · local'}, {value:'api',label:'OpenAI-compatible API'}]}
+		onchange={(value) => { summarySource = value; saveSettings(); if (value === 'ollama') void refreshOllamaModels(); }} />
+{/snippet}
+{#snippet modelPicker(label: string, value: string, models: string[], change: (value: string) => void)}
+	<Dropdown variant="select" {label} {value} searchPlaceholder={locale === 'ru' ? 'Поиск модели' : 'Search models'}
+		emptyLabel={locale === 'ru' ? 'Модели не найдены' : 'No models found'}
+		items={[...new Set([value, ...models])].filter(Boolean).map((model) => ({ value: model, label: model }))} onchange={change} />
+{/snippet}
+{#snippet ollamaControl()}
+	{@render modelPicker(locale === 'ru' ? 'Модель Ollama' : 'Ollama model', ollamaModel, ollamaModels, (value) => { ollamaModel = value; saveSettings(); })}
+	<button class="ghost" onclick={refreshOllamaModels}>{locale === 'ru' ? 'Обновить' : 'Refresh'}</button>
+{/snippet}
+{#snippet apiModelControl()}
+	{@render modelPicker(locale === 'ru' ? 'Модель API' : 'API model', summaryModel, summaryApiModels, (value) => { summaryModel = value; saveSettings(); })}
+	<button class="ghost" disabled={summaryApiChecking} onclick={checkSummaryApi}>{locale === 'ru' ? 'Проверить подключение и получить модели' : 'Check connection and load models'}</button>
+{/snippet}
+{#snippet ggufControl()}
+	<input aria-label={locale === 'ru' ? 'Файл модели' : 'Model file'} readonly value={ggufPath} placeholder=".gguf" title={ggufPath} />
+	<button class="ghost" onclick={pickGguf}>{locale === 'ru' ? 'Выбрать' : 'Choose'}</button>
+{/snippet}
+{#snippet runtimeControl()}
+	<button class="ghost" disabled={runtimeInstalling} onclick={installGgufRuntime}>{locale === 'ru' ? 'Установить движок' : 'Install runtime'}</button>
+{/snippet}
+{#snippet managedControl()}
+	{#if managedGgufPath}
+		<button class="ghost" onclick={() => { ggufPath = managedGgufPath ?? ''; saveSettings(); }}>{locale === 'ru' ? 'Выбрать' : 'Use'}</button>
+	{:else}
+		<button class="ghost" disabled={runtimeInstalling} onclick={downloadGgufModel}>{locale === 'ru' ? 'Скачать' : 'Download'}</button>
+	{/if}
+	{#if modelProgress}<progress aria-label="Qwen3-4B" max={modelProgress.total} value={modelProgress.downloaded}></progress>{/if}
+{/snippet}
+{#snippet endpointControl()}
+	<input aria-label="API URL" value={summaryEndpoint} onchange={(event) => { summaryEndpoint = event.currentTarget.value; saveSettings(); }} />
+{/snippet}
+{#snippet keyControl()}
+	<input aria-label="API key" type="password" autocomplete="off" bind:value={summaryApiKey}
+		onchange={(event) => { summaryApiKey = event.currentTarget.value; void saveApiKey(); }} />
+{/snippet}
 {#snippet settingRow(label: string, description: string, status: string, controls: import('svelte').Snippet)}
 	<div class="setting-row">
-		<div class="setting-copy" title={description}><strong>{label}</strong><span>{description}</span><small>{status}</small></div>
+		<div class="setting-copy" title={description}><strong>{label}</strong><span>{description}</span>{#if status}<small>{status}</small>{/if}</div>
 		<div class="setting-controls">{@render controls()}</div>
 	</div>
 {/snippet}
@@ -1472,16 +1544,15 @@
 	.settings-navigation { min-height: 48px; flex: none; border-bottom: 1px solid #8884; }
 	.settings-content { min-height: 0; overflow: auto; padding: 18px 19px; }
 	.settings-list { max-width: 760px; border-block: 1px solid #87958a55; }
-	.setting-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 16px; padding: 14px 0; font-size: 13px; }
+	.setting-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 52%); align-items: center; gap: 16px; padding: 14px 0; font-size: 13px; }
 	.setting-row + .setting-row { border-top: 1px solid #87958a44; }
 	.setting-copy { display: grid; gap: 4px; }
 	.setting-copy strong { font-size: 14px; font-weight: 650; }
 	.setting-copy span, .setting-copy small { opacity: .8; }
 	.setting-copy small { font-size: 12px; }
-	.settings-content .summary-settings { max-width: 760px; font-size: 13px; }
-	.settings-content .summary-settings label { font-size: 13px; font-weight: 600; }
-	.settings-content .summary-settings > button { justify-self: start; }
-	.settings-content .summary-settings input { min-height: 34px; font-weight: 400; }
+	.setting-controls :global(details.select), .setting-controls > input { width: min(230px, 100%); }
+	.setting-controls > input { min-height: 34px; padding-inline: 8px; border: 1px solid #87958a88; border-radius: 8px; background: transparent; color: inherit; font: inherit; }
+	.transcript { overflow-anchor: none; }
 	.setting-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
 	.setting-controls select { min-height: 34px; padding-inline: 8px; border: 1px solid #87958a88; border-radius: 8px; background: transparent; color: inherit; font: inherit; color-scheme: light dark; }
 	.setting-switch { display: inline-flex; align-items: center; gap: 8px; min-height: 34px; cursor: pointer; }

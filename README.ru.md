@@ -33,6 +33,7 @@
 - [Сравнение аудиокодеков и выбор кодировщика Ogg/Opus](docs/OGG_MEASUREMENTS.md)
 - [Диаризация: модели и разметка говорящих](docs/DIARIZATION_RESEARCH.md)
 - [Диаризация: выбор размера окна](docs/diarization-window-experiment.md)
+- [Резервное копирование на Яндекс.Диск: оценка интеграции](docs/yandex-disk-backup-assessment.md)
 
 ## Демонстрация за 60 секунд
 

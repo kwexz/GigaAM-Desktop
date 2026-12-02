@@ -117,10 +117,28 @@ describe('GigaAM page', () => {
 		expect(handler).toBeDefined();
 		handler?.({ event: 'live-stream-draft', id: 1, payload: [historyItem.id, ['Текущая фраза', '']] });
 		const row = (await screen.findByText('Текущая фраза')).closest('.segment')!;
-		expect(row.closest('.transcript')).toBeTruthy();
+		const pane = row.closest<HTMLElement>('.transcript')!;
+		expect(pane).toBeTruthy();
 		expect(row.querySelector('button, textarea')).toBeNull();
+		let height = 500;
+		let top = 100;
+		Object.defineProperties(pane, {
+			clientHeight: { value: 100 },
+			scrollHeight: { get: () => height },
+			scrollTop: { get: () => top, set: (value: number) => { top = Math.min(value, height - 100); } }
+		});
+		await fireEvent.scroll(pane);
+		handler?.({ event: 'live-stream-draft', id: 1, payload: [historyItem.id, ['Продолжение фразы', '']] });
+		await screen.findByText('Продолжение фразы');
+		expect(pane.scrollTop).toBe(100);
+		pane.scrollTop = 400;
+		await fireEvent.scroll(pane);
+		height = 600;
+		handler?.({ event: 'live-stream-draft', id: 1, payload: [historyItem.id, ['Новый текст', '']] });
+		await screen.findByText('Новый текст');
+		expect(pane.scrollTop).toBe(500);
 		handler?.({ event: 'live-stream-draft', id: 1, payload: [historyItem.id, ['', '']] });
-		await waitFor(() => expect(screen.queryByText('Текущая фраза')).not.toBeInTheDocument());
+		await waitFor(() => expect(screen.queryByText('Новый текст')).not.toBeInTheDocument());
 	});
 	it('closes settings and Drive when a catalog recording is selected', async () => {
 		mockBackend({ items: [historyItem] });
@@ -380,7 +398,11 @@ describe('GigaAM page', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Суммаризация' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Обновить' }));
 		await waitFor(() => expect(screen.getByText('model-two')).toBeTruthy());
-		await fireEvent.click(screen.getByLabelText('Модель Ollama')); await fireEvent.click(screen.getByText('model-two'));
+		await fireEvent.click(screen.getByLabelText('Модель Ollama'));
+		const picker = within(screen.getByLabelText('Модель Ollama').closest('details')!);
+		await fireEvent.input(picker.getByRole('searchbox'), { target: { value: 'two' } });
+		expect(picker.queryByRole('button', { name: 'model-one' })).not.toBeInTheDocument();
+		await fireEvent.click(picker.getByRole('button', { name: 'model-two' }));
 		expect(JSON.parse(localStorage.getItem('gigaam-summary-settings')!).ollama).toBe('model-two');
 		first.unmount(); render(Page);
 		await fireEvent.click(await screen.findByRole('button', { name: 'Настройки' }));
