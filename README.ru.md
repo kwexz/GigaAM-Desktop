@@ -34,6 +34,7 @@
 - [Диаризация: модели и разметка говорящих](docs/DIARIZATION_RESEARCH.md)
 - [Диаризация: выбор размера окна](docs/diarization-window-experiment.md)
 - [Резервное копирование на Яндекс.Диск: оценка интеграции](docs/yandex-disk-backup-assessment.md)
+- [Настройка подключения к Яндекс.Диску](docs/yandex-disk-setup.md)
 
 ## Демонстрация за 60 секунд
 

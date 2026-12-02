@@ -262,6 +262,20 @@
 		try { await invoke('cancel_summary', { id: summaryTaskId }); } catch (cause) { summaryStopping = false; summaryCancelled = false; error = String(cause); }
 	}
 	let driveBrowserOpen = $state(false);
+ let yandex = $state(false);
+ let yandexConnected = $state(false);
+  let yandexBusy = $state(false);
+  let yandexError = $state('');
+ async function toggleYandex() {
+  yandexBusy = true;
+  yandexError = '';
+  try {
+   const enabled = !yandexConnected;
+   await invoke('yandex_disk_connection', { enabled });
+   yandexConnected = enabled;
+  } catch (failure) { yandexError = String(failure); }
+  finally { yandexBusy = false; }
+ }
 	let driveTab = $state<'settings' | 'progress'>('progress');
 	let backupProgress = $state<BackupProgress>();
 	function backupRecording(path: string) {
@@ -1207,6 +1221,7 @@
 		void invoke<string | null>('installed_diarization_model').then((path) => { if (path) diarizationModel = path; }).catch(() => {});
 		let refreshing = false;
 		void invoke<string | null>('installed_summary_model').then((path) => { managedGgufPath = path; if (path && !ggufPath) ggufPath = path; }).catch(() => {});
+		void invoke<boolean>('yandex_disk_connected').then((connected) => yandexConnected = connected).catch(() => {});
 		void invoke<boolean>('google_drive_connected').then((connected) => googleConnected = connected).catch(() => {});
 		const poll = () => {
 			if (refreshing) return;
@@ -1281,21 +1296,25 @@
 	<header>
 		{#if browserMode}<span class="header-web-status" data-testid="web-mode-banner">{locale === 'ru' ? 'Web · аудио локально · ASR на сервере' : 'Web · local audio · server ASR'}</span>{/if}
 		<div class="brand"><span class="mark">G</span><strong>GigaAM</strong><span>Desktop</span><button class="version-link" title="GitHub" onclick={() => { if (browserMode) window.open('https://github.com/kwexz/GigaAM-Desktop', '_blank', 'noopener,noreferrer'); else void openUrl('https://github.com/kwexz/GigaAM-Desktop'); }}>{locale === 'ru' ? 'Версия' : 'Version'} {__APP_VERSION__} b{__BUILD_ID__}</button>{#if updateAvailable}<button class="version-link update-link" onclick={() => { if (browserMode) window.open('https://github.com/kwexz/GigaAM-Desktop/releases/latest', '_blank', 'noopener,noreferrer'); else void openUrl('https://github.com/kwexz/GigaAM-Desktop/releases/latest'); }}>{locale === 'ru' ? 'Есть новая версия' : 'New version available'}</button>{/if}</div>
-		<div class="header-actions">{#if !browserMode}<button class="ghost drive-icon" title="Google Drive" aria-label="Google Drive" aria-pressed={driveBrowserOpen} onclick={() => { driveBrowserOpen = !driveBrowserOpen; if (driveBrowserOpen) { sidebarMode = 'files'; cancelSettings(); } }}><svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20"><path fill="#34a853" d="M8.1 3h5.1l-8 14H.1z"/><path fill="#4285f4" d="M13.2 3 21 16.5l-2.5 4.4L10.7 7.4z"/><path fill="#fbbc04" d="M5.2 16.5H21l-2.5 4.4H2.7z"/></svg></button>{/if}<button class="ghost settings-button" aria-label={locale === 'ru' ? 'Настройки' : 'Settings'} title={locale === 'ru' ? 'Настройки' : 'Settings'} aria-pressed={summarySettingsOpen} onclick={openSettings}>⚙</button><Dropdown variant="header" label={locale === 'ru' ? 'Тема' : 'Theme'}>{#snippet trigger()}{theme === 'system' ? '◐' : theme === 'light' ? '☀' : '☾'}{/snippet}<button onclick={() => setTheme('system')}>◐ {locale === 'ru' ? 'Системная' : 'System'}</button><button onclick={() => setTheme('light')}>☀ {locale === 'ru' ? 'Светлая' : 'Light'}</button><button onclick={() => setTheme('dark')}>☾ {locale === 'ru' ? 'Тёмная' : 'Dark'}</button></Dropdown><Dropdown variant="header" label={locale === 'ru' ? 'Язык' : 'Language'}>{#snippet trigger()}<span class="language-code">{locale === 'ru' ? 'RU' : 'EN'}</span>{/snippet}<button onclick={() => locale = 'ru'}>🇷🇺 Русский</button><button onclick={() => locale = 'en'}>EN English</button></Dropdown></div>
+		<div class="header-actions">{#if !browserMode}<button class="ghost drive-icon" title={locale === 'ru' ? 'Резервные копии' : 'Backups'} aria-label={locale === 'ru' ? 'Резервные копии' : 'Backups'} aria-pressed={driveBrowserOpen} onclick={() => { driveBrowserOpen = !driveBrowserOpen; if (driveBrowserOpen) { sidebarMode = 'files'; cancelSettings(); } }}><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 8h16v12H4zM3 4h18v4H3zM12 17v-6m-3 3 3-3 3 3"/></svg></button>{/if}<button class="ghost settings-button" aria-label={locale === 'ru' ? 'Настройки' : 'Settings'} title={locale === 'ru' ? 'Настройки' : 'Settings'} aria-pressed={summarySettingsOpen} onclick={openSettings}>⚙</button><Dropdown variant="header" label={locale === 'ru' ? 'Тема' : 'Theme'}>{#snippet trigger()}{theme === 'system' ? '◐' : theme === 'light' ? '☀' : '☾'}{/snippet}<button onclick={() => setTheme('system')}>◐ {locale === 'ru' ? 'Системная' : 'System'}</button><button onclick={() => setTheme('light')}>☀ {locale === 'ru' ? 'Светлая' : 'Light'}</button><button onclick={() => setTheme('dark')}>☾ {locale === 'ru' ? 'Тёмная' : 'Dark'}</button></Dropdown><Dropdown variant="header" label={locale === 'ru' ? 'Язык' : 'Language'}>{#snippet trigger()}<span class="language-code">{locale === 'ru' ? 'RU' : 'EN'}</span>{/snippet}<button onclick={() => locale = 'ru'}>🇷🇺 Русский</button><button onclick={() => locale = 'en'}>EN English</button></Dropdown></div>
 	</header>
 
 	<aside class:drive-layout={driveBrowserOpen} class:drive-settings={driveBrowserOpen && driveTab === 'settings'}>
 		{#if sidebarMode === 'files' || driveBrowserOpen}
 			{#if driveBrowserOpen}
-				<div class="drive-tabs" role="group" aria-label="Google Drive">
+				<div class="drive-tabs" role="group" aria-label={locale === 'ru' ? 'Резервные копии' : 'Backups'}>
+                    <button class="ghost" title="Google Drive" aria-label="Google Drive" aria-pressed={!yandex} onclick={() => yandex = false}><svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20"><path fill="#34a853" d="M8.1 3h5.1l-8 14H.1z"/><path fill="#4285f4" d="M13.2 3 21 16.5l-2.5 4.4L10.7 7.4z"/><path fill="#fbbc04" d="M5.2 16.5H21l-2.5 4.4H2.7z"/></svg></button>
+                    <button class="ghost" title="Яндекс.Диск" aria-label="Яндекс.Диск" aria-pressed={yandex} onclick={() => yandex = true}><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24"><circle cx="12" cy="12" r="11" fill="#fc3f1d"/><path fill="none" stroke="white" stroke-width="2" d="M15 18V6h-3a4 4 0 0 0 0 8h3m-3 0-3 4"/></svg></button>
 					<button class="ghost" aria-pressed={driveTab === 'settings'} onclick={() => driveTab = 'settings'}>{locale === 'ru' ? 'Настройки' : 'Settings'}</button>
 					<button class="ghost" aria-pressed={driveTab === 'progress'} onclick={() => driveTab = 'progress'}>{locale === 'ru' ? 'Прогресс' : 'Progress'}</button>
+					<small class="backup-connection-status">{(yandex ? yandexConnected : googleConnected) ? (locale === 'ru' ? 'Подключено' : 'Connected') : (locale === 'ru' ? 'Не подключено' : 'Not connected')}</small>
 				</div>
 				<div class="drive-controls" class:drive-header-status={driveTab === 'progress'}>
+					{#if yandex && yandexError}<p role="alert">{yandexError}</p>{/if}
 					{#if driveTab === 'settings'}
-					<button class="ghost" disabled={googleBusy} onclick={() => void toggleGoogleDrive()}>{googleConnected ? (locale === 'ru' ? 'Отключить' : 'Disconnect') : (locale === 'ru' ? 'Подключить' : 'Connect')}</button>
+					<button class="ghost" disabled={yandex ? yandexBusy : googleBusy} onclick={() => yandex ? void toggleYandex() : void toggleGoogleDrive()}>{(yandex ? yandexConnected : googleConnected) ? (locale === 'ru' ? 'Отключить' : 'Disconnect') : (locale === 'ru' ? 'Подключить' : 'Connect')}</button>
 					{/if}
-					<LibraryBackupPanel connected={googleConnected} {locale} tab={driveTab} describe={backupLabel} onprogress={(value) => backupProgress = value} />
+					{#key yandex}<LibraryBackupPanel {yandex} connected={yandex ? yandexConnected : googleConnected} {locale} tab={driveTab} describe={backupLabel} onprogress={(value) => backupProgress = value} />{/key}
 				</div>
 			{/if}
 			<div class="search-row"><label class="search"><span>⌕</span><input bind:value={query} oninput={() => void refresh()} placeholder={t.search} /></label><button class="ghost folder-add" aria-label={locale === 'ru' ? 'Создать папку' : 'Create folder'} title={locale === 'ru' ? 'Создать папку' : 'Create folder'} onclick={() => { folderName = ''; folderDialog = 'create'; }}><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 6h7l2 2h9v11H3zM15 10v6m-3-3h6"/></svg></button></div>

@@ -49,7 +49,7 @@ half = "2.7"
 hound = "3.5"
 ndarray = "0.17"
 ort = "2.0.0-rc.13"
-reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "native-tls", "form"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "native-tls", "form", "json", "query"] }
 rubato = "0.16"
 rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 rustfft = "6.4"

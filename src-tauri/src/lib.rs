@@ -36,6 +36,7 @@ use domain::{
 };
 use export::ExportFormat;
 use live::{ArchiveFormat, LiveCapture, LiveSource, LiveStatus, clamp_gain};
+mod yandex_disk;
 use model_manager::{ModelManager, ModelStatus};
 use pipeline::{LiveScanner, NativeFileProcessor};
 use queue::process_next;
@@ -185,8 +186,24 @@ async fn google_drive_disconnect() -> Result<(),String> {
 #[tauri::command]
 fn google_drive_connected() -> bool { google_drive::connected() }
 
+#[tauri::command]
+async fn yandex_disk_connection(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if enabled {
+            yandex_disk::connect(|url| {
+                use tauri_plugin_opener::OpenerExt;
+                app.opener().open_url(url, None::<String>).map_err(|_| anyhow::anyhow!("Не удалось открыть браузер"))
+            })
+        } else { yandex_disk::disconnect() }.map_err(|error| error.to_string())
+    }).await.map_err(|_| "Ошибка подключения Яндекс.Диска")?
+}
+
+#[tauri::command]
+fn yandex_disk_connected() -> bool { yandex_disk::connected() }
+
 #[derive(Default, Clone, serde::Serialize)]
 struct LibraryBackupStatus {
+    yandex: bool,
     pending_backup: bool,
     progress: LibraryProgress,
     prepared_restore: Option<String>,
@@ -232,29 +249,62 @@ fn library_backup_status(app: tauri::AppHandle, state: tauri::State<'_, LibraryB
 }
 
 #[tauri::command]
-async fn library_backup_save_now(app: tauri::AppHandle, state: tauri::State<'_, LibraryBackupState>) -> Result<(), String> {
+async fn library_backup_save_now(app: tauri::AppHandle, state: tauri::State<'_, LibraryBackupState>, yandex: Option<bool>) -> Result<(), String> {
     let root = app.path().app_data_dir().map_err(|error| error.to_string())?;
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || run_library_backup(&root, &state, false))
+    tauri::async_runtime::spawn_blocking(move || {
+        if yandex != Some(true) { return run_library_backup(&root, &state, false); }
+        let _operation = LibraryBackupOperation::begin(&state)?;
+        {
+            let mut status = state.lock().map_err(|_| "Backup status unavailable")?;
+            status.yandex = true;
+            status.progress.operation = "upload";
+        }
+        let workspace = root.join("library-backup/yandex-capture");
+        std::fs::create_dir_all(&workspace).map_err(|error| error.to_string())?;
+        let result = (|| -> anyhow::Result<()> {
+            let store = Store::open_read_only(&root.join("gigaam.sqlite3"))?;
+            anyhow::ensure!(!store.has_active()?, "Дождитесь завершения записи и распознавания");
+            let capture = workspace.join(new_id());
+            std::fs::create_dir(&capture)?;
+            let result = (|| {
+                let inventory = store.backup_inventory(&root, &capture)?;
+                let manifest = backup_files::Manifest::from_sources(&inventory)?;
+                let sources: Vec<_> = inventory.into_iter().map(|(_, path)| path).collect();
+                yandex_disk::upload(&manifest, &sources, &mut |path, done, total| library_progress(&state, path, done, total))
+            })();
+            let _ = std::fs::remove_dir_all(capture);
+            result
+        })().map_err(|error| error.to_string());
+        if let Err(error) = &result { state.lock().map_err(|_| "Backup status unavailable")?.error = Some(error.clone()); }
+        result
+    })
         .await.map_err(|_| "Library backup task failed")?
 }
 
 #[tauri::command]
-async fn library_backup_prepare_restore(app: tauri::AppHandle, state: tauri::State<'_, LibraryBackupState>) -> Result<String, String> {
+async fn library_backup_prepare_restore(app: tauri::AppHandle, state: tauri::State<'_, LibraryBackupState>, yandex: Option<bool>) -> Result<String, String> {
     let root = app.path().app_data_dir().map_err(|error| error.to_string())?;
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _operation = LibraryBackupOperation::begin(&state)?;
-        state.lock().map_err(|_| "Backup status unavailable")?.progress.operation = "restore";
+        {
+            let mut status = state.lock().map_err(|_| "Backup status unavailable")?;
+            status.yandex = yandex == Some(true);
+            status.progress.operation = "restore";
+        }
         let cache = root.join("library-backup");
         let parent = cache.join("restores");
         std::fs::create_dir_all(&parent).map_err(|error| error.to_string())?;
         let id = new_id();
         let staging = parent.join(&id);
-        if let Err(error) = google_drive::restore_current_library(
+        let mut progress = |path: &str, done, total| library_progress(&state, path, done, total);
+        let result = if yandex == Some(true) { yandex_disk::restore(&staging, &root, &mut progress) } else { google_drive::restore_current_library(
             &cache.join("blocks"), &staging, Some(&root),
-            &mut |path, done, total| library_progress(&state, path, done, total),
-        ) {
+            &mut progress,
+        ).map(|_| ()).map_err(|error| anyhow::anyhow!(error)) };
+        if let Err(error) = result {
+            let _ = std::fs::remove_dir_all(&staging);
             let error = error.to_string();
             state.lock().map_err(|_| "Backup status unavailable")?.error = Some(error.clone());
             return Err(error);
@@ -373,6 +423,7 @@ impl<'a> LibraryBackupOperation<'a> {
         let mut status = state.lock().map_err(|_| "Backup status unavailable")?;
         if status.running { return Err("A library backup or restore is already running".into()); }
         status.running = true;
+        status.yandex = false;
         status.error = None;
         status.progress = LibraryProgress::default();
         Ok(Self(state))
@@ -2094,6 +2145,8 @@ pub fn run() {
             google_drive_connect,
             google_drive_disconnect,
             google_drive_connected,
+            yandex_disk_connection,
+            yandex_disk_connected,
             load_organization,
             save_organization,
             enqueue_files,

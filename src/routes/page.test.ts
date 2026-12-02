@@ -140,12 +140,24 @@ describe('GigaAM page', () => {
 		handler?.({ event: 'live-stream-draft', id: 1, payload: [historyItem.id, ['', '']] });
 		await waitFor(() => expect(screen.queryByText('Новый текст')).not.toBeInTheDocument());
 	});
+	it('selects Yandex in the backup header and routes save to that provider', async () => {
+		const backend = invoke.getMockImplementation()!;
+		invoke.mockImplementation(async (command: string, ...args: unknown[]) =>
+			command === 'yandex_disk_connected' ? true : backend(command, ...args));
+		render(Page);
+		expect(screen.queryByRole('button', { name: 'Яндекс.Диск' })).not.toBeInTheDocument();
+		await fireEvent.click(await screen.findByRole('button', { name: 'Резервные копии' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Яндекс.Диск' }));
+		await fireEvent.click(within(screen.getByRole('group', { name: 'Резервные копии' })).getByRole('button', { name: 'Настройки' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Сохранить сейчас' }));
+		expect(invoke).toHaveBeenCalledWith('library_backup_save_now', { yandex: true });
+	});
 	it('closes settings and Drive when a catalog recording is selected', async () => {
 		mockBackend({ items: [historyItem] });
 		render(Page);
 		const item = await screen.findByText('meeting.wav');
 		const settings = screen.getByRole('button', { name: 'Настройки' });
-		const drive = screen.getByRole('button', { name: 'Google Drive' });
+		const drive = screen.getByRole('button', { name: 'Резервные копии' });
 		await fireEvent.click(settings);
 		expect(settings).toHaveAttribute('aria-pressed', 'true');
 		await fireEvent.click(item);
@@ -546,20 +558,20 @@ describe('GigaAM page', () => {
 		});
 		render(Page);
 		const tree = await screen.findByRole('tree');
-		await fireEvent.click(screen.getByRole('button', { name: 'Google Drive' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Резервные копии' }));
 		const file = await screen.findByRole('progressbar', { name: 'meeting.wav · tx-1.wav' });
 		expect(tree).toContainElement(file);
 		expect(file).toHaveAttribute('value', '2');
 		expect(screen.getByRole('progressbar', { name: 'Общий прогресс' })).toHaveAttribute('max', '5');
 		expect(invoke).not.toHaveBeenCalledWith('google_drive_tree');
-		const driveTabs = within(screen.getByRole('group', { name: 'Google Drive' }));
+		const driveTabs = within(screen.getByRole('group', { name: 'Резервные копии' }));
 		await fireEvent.click(driveTabs.getByRole('button', { name: 'Настройки' }));
 		expect(screen.getByRole('button', { name: 'Сохранить сейчас' })).toBeVisible();
 		expect(screen.queryByRole('progressbar')).toBeNull();
 		await fireEvent.click(driveTabs.getByRole('button', { name: 'Прогресс' }));
 		expect(screen.queryByRole('button', { name: 'Сохранить сейчас' })).toBeNull();
 		expect(screen.getByRole('tree')).toBe(tree);
-		await fireEvent.click(screen.getByRole('button', { name: 'Google Drive' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Резервные копии' }));
 		expect(screen.getByRole('tree')).toBe(tree);
 	});
 

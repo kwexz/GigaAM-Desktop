@@ -6,8 +6,8 @@
 	import { invoke } from '@tauri-apps/api/core';
 	import { onMount } from 'svelte';
 
-	let { connected, locale, tab = 'settings', onprogress, describe }: { connected: boolean; locale: string; tab?: 'settings' | 'progress'; onprogress?: (progress: BackupProgress) => void; describe?: (path: string) => string } = $props();
-	type Status = { automatic: boolean; running: boolean; pending_backup?: boolean; last_success_ms: number | null; error: string | null; progress?: BackupProgress };
+	let { yandex = false, connected, locale, tab = 'settings', onprogress, describe }: { yandex?: boolean; connected: boolean; locale: string; tab?: 'settings' | 'progress'; onprogress?: (progress: BackupProgress) => void; describe?: (path: string) => string } = $props();
+	type Status = { yandex?: boolean; automatic: boolean; running: boolean; pending_backup?: boolean; last_success_ms: number | null; error: string | null; progress?: BackupProgress };
 	let status = $state<Status>();
 	let saving = $state(false);
 	let restoring = $state(false);
@@ -15,7 +15,7 @@
 	let error = $state('');
 	async function refresh() {
 		status = await invoke<Status>('library_backup_status');
-		if (status?.progress) onprogress?.(status.progress);
+		onprogress?.(status?.progress && Boolean(status.yandex) === yandex ? status.progress : { operation: '', current: '', total: 0, done: 0, files: {} });
 	}
 	onMount(() => {
 		const update = () => void refresh().catch(() => {});
@@ -34,7 +34,7 @@
 	async function save() {
 		saving = true;
 		error = '';
-		try { await invoke('library_backup_save_now'); }
+		try { await invoke('library_backup_save_now', yandex ? { yandex } : undefined); }
 		catch (failure) { error = String(failure); }
 		finally {
 			await refresh().catch(() => {});
@@ -47,7 +47,7 @@
 		prepared = undefined;
 		error = '';
 		try {
-			prepared = await invoke<string>('library_backup_prepare_restore');
+			prepared = await invoke<string>('library_backup_prepare_restore', yandex ? { yandex } : undefined);
 		} catch (failure) { error = String(failure); }
 		finally {
 			await refresh().catch(() => {});
@@ -65,7 +65,7 @@
 <section class:compact={tab === 'progress'} aria-label={locale === 'ru' ? 'Бекап библиотеки' : 'Library backup'}>
 	{#if tab === 'settings'}
 	<h2>{locale === 'ru' ? 'Бекап библиотеки' : 'Library backup'}</h2>
-	<label><input type="checkbox" checked={status?.automatic ?? false} disabled={!status || (!connected && !status.automatic)} onchange={(event) => void setAutomatic(event.currentTarget.checked)} /> {locale === 'ru' ? 'Автоматический бекап' : 'Automatic backup'}</label>
+{#if !yandex}	<label><input type="checkbox" checked={status?.automatic ?? false} disabled={!status || (!connected && !status.automatic)} onchange={(event) => void setAutomatic(event.currentTarget.checked)} /> {locale === 'ru' ? 'Автоматический бекап' : 'Automatic backup'}</label>{/if}
 	<button class="ghost" disabled={!connected || saving || restoring || status?.running} onclick={() => void save()}>
 		{locale === 'ru' ? 'Сохранить сейчас' : 'Save now'}
 	</button>
@@ -74,7 +74,7 @@
 	</button>
 	{/if}
 	{#if tab === 'progress'}
-	{#if status?.progress?.total}
+	{#if status?.progress?.total && Boolean(status.yandex) === yandex}
 		{@const progress = status.progress}
 		<p title={locale === 'ru' ? 'Учитываются и файлы, уже сохранённые на Диске' : 'Includes files already saved on Drive'}>{progress.operation === 'restore' ? (locale === 'ru' ? 'Восстановление' : 'Restore') : (locale === 'ru' ? 'Сверка и бекап' : 'Check and back up')} · {Math.floor(progress.done / progress.total * 100)}% <progress aria-label={locale === 'ru' ? 'Общий прогресс' : 'Overall progress'} max={progress.total} value={progress.done}></progress></p>
 		{#if status.running && progress.current}
@@ -91,7 +91,7 @@
 		<p>{locale === 'ru' ? 'Нет активных операций' : 'No active operations'}</p>
 	{/if}
 	{/if}
-	{#if status?.pending_backup && !status.running}
+	{#if !yandex && status?.pending_backup && !status.running}
 		<p role="status">{connected
 			? (locale === 'ru' ? 'Незавершённый бекап будет продолжен автоматически.' : 'The unfinished backup will resume automatically.')
 			: (locale === 'ru' ? 'Для продолжения бекапа подключите Google Drive.' : 'Connect Google Drive to resume the backup.')}</p>
@@ -101,11 +101,11 @@
 		<button disabled={restoring || status?.running} onclick={() => prepared && void applyRestore(prepared)}>{locale === 'ru' ? 'Восстановить всё' : 'Restore everything'}</button>
 		<button disabled={restoring} onclick={() => prepared = undefined}>{locale === 'ru' ? 'Отмена' : 'Cancel'}</button>
 	{/if}
-	{#if tab === 'settings' && status?.last_success_ms != null}
+	{#if !yandex && tab === 'settings' && status?.last_success_ms != null}
 		<p>{locale === 'ru' ? 'Последняя проверенная копия:' : 'Last verified backup:'} {new Date(status.last_success_ms).toLocaleString(locale)}</p>
 	{/if}
-	{#if error || status?.error}<p role="alert">{error || status?.error}</p>{/if}
-	{#if status?.automatic && !status.running && (!connected || (status.error && status.progress?.operation !== 'restore'))}
+	{#if error || (status?.error && Boolean(status.yandex) === yandex)}<p role="alert">{error || status?.error}</p>{/if}
+	{#if !yandex && status?.automatic && !status.running && (!connected || (status.error && status.progress?.operation !== 'restore'))}
 		<p role="status">{!connected
 			? (locale === 'ru' ? 'Автобекап ожидает подключения к Google Drive.' : 'Automatic backup is waiting for a Google Drive connection.')
 			: (locale === 'ru' ? 'Автобекап повторит попытку после ошибки.' : 'Automatic backup will retry after the error.')}</p>
