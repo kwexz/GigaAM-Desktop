@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Page from './+page.svelte';
+import { listen } from '@tauri-apps/api/event';
 import * as browserStorage from '../lib/browser-storage';
 
 const { invoke, open, save, revealItemInDir, openUrl, onDragDropEvent } = vi.hoisted(() => ({
@@ -63,6 +64,7 @@ function mockBackend(options: { installed?: boolean; items?: Item[] } = {}) {
 			case 'list_history': return items;
 			case 'load_organization': return [];
 			case 'list_queue': return [];
+			case 'v4_model_status':
 			case 'model_status': return { installed, downloading: false, downloaded_bytes: 0, total_bytes: 227_222_878, error: null };
 			case 'list_microphones': return ['Test microphone'];
 			case 'live_status': return null;
@@ -81,6 +83,45 @@ describe('GigaAM page', () => {
 		mockBackend();
 	});
 	afterEach(() => { cleanup(); });
+	it('defaults to v4 and streaming and remembers explicit overrides', async () => {
+		const view = render(Page);
+		const open = async () => fireEvent.click(await screen.findByRole('button', { name: 'Настройки' }));
+		await open();
+		const model = () => screen.getByRole('combobox', { name: 'Модель распознавания' });
+		const draft = () => screen.getByRole('checkbox', { name: 'Потоковый черновик' });
+		expect(model()).toHaveValue('v4');
+		expect(draft()).toBeChecked();
+		await fireEvent.change(model(), { target: { value: 'v3' } });
+		await fireEvent.click(draft());
+		view.unmount();
+		render(Page);
+		await open();
+		expect(model()).toHaveValue('v3');
+		expect(draft()).not.toBeChecked();
+	});
+	it('shows the current draft inside the transcript without editing controls', async () => {
+		mockBackend({ items: [historyItem] });
+		const backend = invoke.getMockImplementation()!;
+		invoke.mockImplementation(async (command: string, ...args: unknown[]) => {
+			if (command === 'start_live') return { id: historyItem.id, started_ms: Date.now() };
+			if (command === 'live_status') return { model_ready: true };
+			if (command === 'stream_model_installed') return true;
+			return backend(command, ...args);
+		});
+		render(Page);
+		await waitFor(() => expect(screen.queryByText('Требуется модель распознавания')).not.toBeInTheDocument());
+		await fireEvent.click(screen.getByRole('button', { name: 'Записать' }));
+		await fireEvent.click(screen.getByRole('button', { name: '●Запись' }));
+		await screen.findByText('Проверочный текст');
+		const handler = vi.mocked(listen).mock.calls.filter(([name]) => name === 'live-stream-draft').at(-1)?.[1];
+		expect(handler).toBeDefined();
+		handler?.({ event: 'live-stream-draft', id: 1, payload: [historyItem.id, ['Текущая фраза', '']] });
+		const row = (await screen.findByText('Текущая фраза')).closest('.segment')!;
+		expect(row.closest('.transcript')).toBeTruthy();
+		expect(row.querySelector('button, textarea')).toBeNull();
+		handler?.({ event: 'live-stream-draft', id: 1, payload: [historyItem.id, ['', '']] });
+		await waitFor(() => expect(screen.queryByText('Текущая фраза')).not.toBeInTheDocument());
+	});
 	it('closes settings and Drive when a catalog recording is selected', async () => {
 		mockBackend({ items: [historyItem] });
 		render(Page);
@@ -184,7 +225,7 @@ describe('GigaAM page', () => {
 		mockBackend(); render(Page); await waitFor(() => expect(onDragDropEvent).toHaveBeenCalled());
 		Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => null });
 		onDragDropEvent.mock.calls.at(-1)![0]({ payload: { type: 'drop', paths: ['C:\\audio\\sample.opus'], position: { x: 1, y: 1 } } });
-		await waitFor(() => expect(invoke).toHaveBeenCalledWith('enqueue_files', { paths: ['C:\\audio\\sample.opus'] }));
+		await waitFor(() => expect(invoke).toHaveBeenCalledWith('enqueue_files', { paths: ['C:\\audio\\sample.opus'], useV4: true }));
 	});
 	it('highlights a grouped transcript while its audio is playing', async () => {
 		mockBackend({ items: [historyItem] });
@@ -202,7 +243,7 @@ describe('GigaAM page', () => {
 		await fireEvent.click(await screen.findByText('meeting.wav'));
 		await fireEvent.click(screen.getByText('Распознать с диаризацией', { selector: 'button' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Продолжить' }));
-		expect(await screen.findByRole('button', { name: /Загрузить модель говорящих/ })).toBeTruthy();
+		expect(await screen.findByText('Разметка говорящих')).toBeVisible();
 		expect(invoke).not.toHaveBeenCalledWith('retry_transcription', expect.anything());
 	});
 	it('passes a chosen speaker count without retranscribing a completed recording', async () => {
@@ -506,9 +547,9 @@ describe('GigaAM page', () => {
 
 		const download = await screen.findByRole('button', { name: 'Загрузить' });
 		expect(screen.getByText('Требуется модель распознавания')).toBeInTheDocument();
-		await waitFor(() => expect(screen.getByText('GigaAM v3 · 217 MiB')).toBeInTheDocument());
+		await waitFor(() => expect(screen.getByText('GigaAM v4 · 217 MiB')).toBeInTheDocument());
 		await fireEvent.click(download);
-		expect(invoke).toHaveBeenCalledWith('download_model');
+		expect(invoke).toHaveBeenCalledWith('download_v4_model');
 	});
 
 	it('switches the visible UI language', async () => {
@@ -605,18 +646,18 @@ describe('GigaAM page', () => {
 		await waitFor(() => expect(add).toBeEnabled());
 
 		await fireEvent.click(add);
-		await waitFor(() => expect(invoke).toHaveBeenCalledWith('enqueue_files', { paths: ['C:\\audio\\sample.wav'] }));
+		await waitFor(() => expect(invoke).toHaveBeenCalledWith('enqueue_files', { paths: ['C:\\audio\\sample.wav'], useV4: true }));
 		expect(open).toHaveBeenCalledWith(expect.objectContaining({ multiple: true, directory: false }));
 	});
 	it('accepts a native dropped media file even when the model is not installed', async () => {
 		const backend = invoke.getMockImplementation()!;
-		invoke.mockImplementation((command: string, ...args: unknown[]) => command === 'model_status' ? Promise.resolve({ installed: false, downloading: false, downloaded_bytes: 0, total_bytes: 0 }) : backend(command, ...args));
+		invoke.mockImplementation((command: string, ...args: unknown[]) => command === 'v4_model_status' ? Promise.resolve({ installed: false, downloading: false, downloaded_bytes: 0, total_bytes: 0 }) : backend(command, ...args));
 		render(Page);
 		await waitFor(() => expect(onDragDropEvent).toHaveBeenCalled());
 		const handler = onDragDropEvent.mock.calls.at(-1)![0];
 		Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => null });
 		handler({ payload: { type: 'drop', paths: ['C:\\audio\\sample.wav'], position: { x: 1, y: 1 } } });
-		await waitFor(() => expect(invoke).toHaveBeenCalledWith('enqueue_files', { paths: ['C:\\audio\\sample.wav'] }));
+		await waitFor(() => expect(invoke).toHaveBeenCalledWith('enqueue_files', { paths: ['C:\\audio\\sample.wav'], useV4: true }));
 	});
 
 	it('starts live recording with the chosen source and archive format', async () => {

@@ -1599,7 +1599,7 @@ fn start_live(
                         .map(|system_changed| mic_changed || system_changed));
                 match result {
                     Ok(true) => {
-                        let _ = app.emit("live-stream-draft", [&mic.text, &system.text]);
+                        let _ = app.emit("live-stream-draft", (&live_id, [&mic.text, &system.text]));
                     }
                     Ok(false) => {}
                     Err(error) => {
@@ -1665,6 +1665,14 @@ fn start_live(
                         *live_error.lock().unwrap() = Some(error.to_string());
                         return;
                     }
+                }
+            }
+            if let Some((_, mic, system)) = draft.as_mut() {
+                let before = (mic.text.len(), system.text.len());
+                mic.discard_draft_before(mic_emitted);
+                system.discard_draft_before(system_emitted);
+                if before != (mic.text.len(), system.text.len()) {
+                    let _ = app.emit("live-stream-draft", (&live_id, [&mic.text, &system.text]));
                 }
             }
             let tick_ms = tick_started.elapsed().as_millis();

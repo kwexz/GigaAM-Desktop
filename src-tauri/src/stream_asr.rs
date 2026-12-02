@@ -57,6 +57,7 @@ pub struct StreamState {
     valid: DynValue,
     predictor: Vec<DynValue>,
     pub text: String,
+    draft_pieces: std::collections::VecDeque<(usize, usize)>,
     pub cursor: usize,
 }
 
@@ -124,6 +125,7 @@ impl StreamAsr {
             predictor,
             text: String::new(),
             cursor,
+            draft_pieces: Default::default(),
         })
     }
 
@@ -152,10 +154,7 @@ impl StreamAsr {
     ) -> Result<bool> {
         let base = (scanner.abs0_seconds() * 16000.0).round() as usize;
         if state.cursor < base {
-            let text = std::mem::take(&mut state.text);
             *state = self.state(base)?;
-            state.text = text;
-            state.text.push(' ');
         }
         let before = state.text.len();
         let samples = scanner.samples_16k();
@@ -176,13 +175,6 @@ impl StreamAsr {
             }
         }
         let changed = before != state.text.len();
-        if state.text.len() > 4096 {
-            let mut start = state.text.len() - 4096;
-            while !state.text.is_char_boundary(start) {
-                start += 1;
-            }
-            state.text.drain(..start);
-        }
         Ok(changed)
     }
 
@@ -250,6 +242,7 @@ impl StreamAsr {
             .into_dimensionality::<ndarray::Ix3>()?;
         ensure!(count <= encoded.len_of(Axis(2)), "Invalid encoder length");
         for frame in 0..count {
+            let sample = state.cursor + frame * 640;
             let frame = Tensor::from_array(
                 encoded
                     .slice(s![.., .., frame..frame + 1])
@@ -274,11 +267,25 @@ impl StreamAsr {
                     break;
                 }
                 state.text.push_str(&self.pieces[token]);
+                state.draft_pieces.push_back((sample, self.pieces[token].len()));
                 state.predictor =
                     self.predict(token as i64, &state.predictor[1], &state.predictor[2])?;
             }
         }
         state.cursor += HOP;
         Ok(())
+    }
+}
+
+impl StreamState {
+    pub fn discard_draft_before(&mut self, seconds: f64) {
+        let boundary = (seconds * 16000.0).round() as usize;
+        let mut bytes = 0;
+        while self.draft_pieces.front().is_some_and(|(sample, _)| *sample < boundary) {
+            if let Some((_, len)) = self.draft_pieces.pop_front() {
+                bytes += len;
+            }
+        }
+        self.text.drain(..bytes);
     }
 }

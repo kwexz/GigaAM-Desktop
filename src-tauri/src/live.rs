@@ -104,6 +104,7 @@ pub(crate) fn mixed_archive_stem<'a>(tracks: impl IntoIterator<Item = &'a std::p
 
 #[derive(Clone, Debug, Serialize)]
 pub struct LiveStatus {
+    pub id: String,
     pub recording: bool,
     pub started_ms: i64,
     pub source: LiveSource,
@@ -242,6 +243,7 @@ impl LiveCapture {
 
     pub fn status(&self) -> LiveStatus {
         LiveStatus {
+            id: self.id.clone(),
             recording: true,
             started_ms: self.started_ms,
             source: self.source,

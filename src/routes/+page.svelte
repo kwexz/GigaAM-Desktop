@@ -453,8 +453,8 @@
 	const emptyModel = { installed: false, downloading: false, downloaded_bytes: 0, total_bytes: 1, error: null as string | null };
 	let v3Model = $state({ ...emptyModel });
 	let v4Model = $state({ ...emptyModel });
-	let useV4 = $state(typeof localStorage !== 'undefined' && localStorage.getItem('gigaam-ctc-v4') === '1');
-	let model = $derived(useV4 ? v4Model : v3Model);
+	let useV4 = $state(typeof localStorage === 'undefined' || localStorage.getItem('gigaam-ctc-version') !== 'v3');
+	let model = $derived((useV4 ? v4Model : v3Model) ?? emptyModel);
 	$effect(() => {
 		const selected = useV4;
 		if (!isTauriRuntime()) return;
@@ -464,26 +464,27 @@
 		}).catch(() => {});
 		return () => { active = false; };
 	});
-	let streaming = $state(false);
+	let streaming = $state(typeof localStorage === 'undefined' || localStorage.getItem('gigaam-streaming') !== 'false');
 	let streamInstalling = $state(false);
 	let streamInstalled = $state(false);
-	$effect(() => {
-		if (streamInstalled) localStorage.setItem('gigaam-streaming', String(streaming));
-	});
-	let streamDraft = $state<[string, string]>(['', '']);
-	async function toggleStreaming() {
-		if (streaming) { streaming = false; return; }
+	$effect(() => { localStorage.setItem('gigaam-streaming', String(streaming)); });
+	let streamDraft = $state<[string, [string, string]] | null>(null);
+	async function installStreaming() {
+		if (streamInstalled || streamInstalling) return;
 		streamInstalling = true;
 		try {
-			if (!streamInstalled) await invoke('download_stream_model');
+			await invoke('download_stream_model');
 			streamInstalled = true;
-			streaming = true;
 		}
 		catch (reason) { error = String(reason); }
 		finally { streamInstalling = false; }
 	}
-	$effect(() => { localStorage.setItem('gigaam-ctc-v4', useV4 ? '1' : '0'); });
+	function selectRecognitionModel(version: string) {
+		useV4 = version === 'v4';
+		localStorage.setItem('gigaam-ctc-version', version);
+	}
 	function downloadRecognitionModel() {
+		if (streaming && useV4) void installStreaming();
 		return invoke(useV4 ? 'download_v4_model' : 'download_model');
 	}
 	let sidebarMode = $state<'files' | 'record'>('files');
@@ -1070,14 +1071,14 @@
 				return;
 			}
 			modelReady = false;
-			streamDraft = ['', ''];
-			const status = await invoke<{ started_ms: number }>('start_live', { source: liveSource, microphone, archiveFormat, micGain, liveName: recordingName(), useV4, streaming });
+			streamDraft = null;
+			if (streaming && !streamInstalled) void installStreaming();
+			const status = await invoke<{ id: string; started_ms: number }>('start_live', { source: liveSource, microphone, archiveFormat, micGain, liveName: recordingName(), useV4, streaming: streaming && streamInstalled });
 			liveStarted = status.started_ms;
 			recording = true;
 			try {
 				await refresh();
-				const liveItem = items.find((item) => item.status === 'transcribing' && !item.source_path);
-				if (liveItem) await selectItem(liveItem.id);
+				if (status.id) await selectItem(status.id);
 			} catch {
 				// запись уже идёт; список подтянется следующим фоновым опросом
 			}
@@ -1176,14 +1177,14 @@
 			}, 250);
 			return () => { window.clearInterval(timer); replayController?.abort(); if (replayEngine) void replayEngine.cancel(''); if (browserAudioUrl) URL.revokeObjectURL(browserAudioUrl); };
 		}
-		const unlistenDraft = listen<[string, string]>('live-stream-draft', ({ payload }) => { streamDraft = payload; });
+		const unlistenDraft = listen<[string, [string, string]]>('live-stream-draft', ({ payload }) => { streamDraft = payload; });
 		void invoke<boolean>('stream_model_installed').then((installed) => {
 			if (!streamInstalling && installed === true) {
-				streaming = localStorage.getItem('gigaam-streaming') === 'true';
 				streamInstalled = true;
 			}
 		}).catch(() => {});
-		const unlistenStreamError = listen<string>('live-stream-error', ({ payload }) => { error = payload; streamDraft = ['', '']; });
+		const unlistenStreamError = listen<string>('live-stream-error', ({ payload }) => { error = payload; streamDraft = null; });
+		void invoke<string | null>('installed_diarization_model').then((path) => { if (path) diarizationModel = path; }).catch(() => {});
 		let refreshing = false;
 		void invoke<string | null>('installed_summary_model').then((path) => { managedGgufPath = path; if (path && !ggufPath) ggufPath = path; }).catch(() => {});
 		void invoke<boolean>('google_drive_connected').then((connected) => googleConnected = connected).catch(() => {});
@@ -1318,26 +1319,27 @@
 	</aside>
 	<div class="sidebar-resizer" role="separator" aria-label={locale === 'ru' ? 'Изменить ширину списка' : 'Resize list'} onpointerdown={beginSidebarResize} onpointermove={resizeSidebar} onpointerup={endSidebarResize} onpointercancel={endSidebarResize}></div>
 
-	{#if summarySettingsOpen}<main class="settings-page" aria-label={locale === 'ru' ? 'Настройки' : 'Settings'}><div class="drive-tabs settings-navigation"><button class="ghost" aria-pressed={settingsTab === 'recognition'} onclick={() => settingsTab = 'recognition'}>{locale === 'ru' ? 'Распознавание' : 'Recognition'}</button><button class="ghost" aria-pressed={settingsTab === 'summary'} onclick={() => settingsTab = 'summary'}>{locale === 'ru' ? 'Суммаризация' : 'Summarization'}</button></div><div class="settings-content">{#if settingsTab === 'recognition'}<div class="summary-settings">{#if !browserMode}<button class="ghost" disabled={diarizationBusy} onclick={() => void downloadDiarizationModel()}>{diarizationBusy ? (locale === 'ru' ? 'Загрузка…' : 'Downloading…') : (locale === 'ru' ? 'Загрузить модель говорящих · 27 МБ' : 'Download speaker model · 27 MB')}</button>{/if}<div class="model-setting" title={locale === 'ru' ? 'Расшифровывает файлы и формирует сохраняемый текст Live.' : 'Transcribes files and produces the saved Live transcript.'}><label>{locale === 'ru' ? 'Модель распознавания' : 'Recognition model'}<select disabled={browserMode} value={useV4 ? "v4" : "v3"} onchange={(event) => { useV4 = event.currentTarget.value === "v4"; }}><option value="v3">GigaAM v3 E2E CTC int8</option><option value="v4">GigaAM v4 E2E CTC int8</option></select></label><span>{model.installed ? (locale === 'ru' ? 'Установлена' : 'Installed') : (locale === 'ru' ? 'Не установлена' : 'Not installed')}</span>{#if !model.installed && !browserMode}<button class="ghost" disabled={model.downloading} onclick={downloadRecognitionModel}>{locale === 'ru' ? 'Скачать модель' : 'Download model'}</button>{/if}</div>
-<div class="model-setting" title={locale === 'ru' ? 'Группирует фрагменты по пунктуации модели CTC. Дополнительная загрузка не нужна.' : 'Groups fragments using CTC punctuation. No separate download required.'}>
-<strong>{locale === 'ru' ? 'Объединение фраз' : 'Phrase grouping'}</strong>
-<span>{locale === 'ru' ? 'Встроено' : 'Built in'}</span>
-<label><input type="checkbox" checked={sentenceView} onchange={(event) => { sentenceView = event.currentTarget.checked; saveSettings(); }} /> {locale === 'ru' ? 'Объединять фрагменты фраз' : 'Join phrase fragments'}</label>
-</div>
-{#if !browserMode}<div class="model-setting" title={locale === 'ru' ? 'Показывает предварительный текст во время записи. Итог сохраняет модель CTC.' : 'Shows provisional text during recording. CTC produces the saved transcript.'}>
-<strong>{locale === 'ru' ? 'Потоковый черновик · GigaAM v4 RNN-T' : 'Streaming draft · GigaAM v4 RNN-T'}</strong>
-<span>{streamInstalled ? (locale === 'ru' ? 'Установлена' : 'Installed') : (locale === 'ru' ? 'Не установлена · 239 МиБ' : 'Not installed · 239 MiB')}</span>
-<button class="ghost" disabled={recording || streamInstalling} aria-pressed={streaming} onclick={toggleStreaming}>{streamInstalling ? (locale === 'ru' ? 'Загрузка…' : 'Downloading…') : streamInstalled ? (streaming ? (locale === 'ru' ? 'Выключить' : 'Disable') : (locale === 'ru' ? 'Включить' : 'Enable')) : (locale === 'ru' ? 'Скачать и включить' : 'Download and enable')}</button>
-</div>{/if}<small>{locale === 'ru' ? 'Применяется к новым заданиям; существующие записи не изменяются.' : 'Applies to new jobs; existing recordings are unchanged.'}</small>{#if modelDirectory}<p class="model-location">{locale === 'ru' ? 'Папка модели GigaAM' : 'GigaAM model folder'}: <code>{modelDirectory}</code></p>{/if}</div>{:else}<div class="summary-settings"><label>{locale === 'ru' ? 'Источник' : 'Provider'}<Dropdown variant="select" label={locale === 'ru' ? 'Источник суммаризации' : 'Summary source'} value={summarySource} items={[{value:'ollama',label:'Ollama · local'},{value:'gguf',label:'GGUF · local'},{value:'api',label:'OpenAI-compatible API'}]} onchange={(value) => { summarySource = value; saveSettings(); if (value === 'ollama') void refreshOllamaModels(); }} /></label>
+	{#if summarySettingsOpen}
+		<main class="settings-page" aria-label={locale === 'ru' ? 'Настройки' : 'Settings'}>
+			<div class="drive-tabs settings-navigation">
+				<button class="ghost" aria-pressed={settingsTab === 'recognition'} onclick={() => settingsTab = 'recognition'}>{locale === 'ru' ? 'Распознавание' : 'Recognition'}</button>
+				<button class="ghost" aria-pressed={settingsTab === 'summary'} onclick={() => settingsTab = 'summary'}>{locale === 'ru' ? 'Суммаризация' : 'Summarization'}</button>
+			</div>
+			<div class="settings-content">
+			{#if settingsTab === 'recognition'}
+				<div class="settings-list">
+					{@render settingRow(locale === 'ru' ? 'Итоговая расшифровка' : 'Final transcript', locale === 'ru' ? 'Распознаёт файлы и сохраняет итоговый текст записи.' : 'Transcribes files and produces the saved transcript.', model.installed ? (locale === 'ru' ? 'Установлена' : 'Installed') : (locale === 'ru' ? 'Не установлена' : 'Not installed'), finalControls)}
+					{@render settingRow(locale === 'ru' ? 'Объединение фраз' : 'Phrase grouping', locale === 'ru' ? 'Объединяет фрагменты по пунктуации.' : 'Joins fragments using punctuation.', locale === 'ru' ? 'Встроено' : 'Built in', phraseControls)}
+					{#if !browserMode}
+						{@render settingRow(locale === 'ru' ? 'Потоковый черновик' : 'Streaming draft', locale === 'ru' ? 'GigaAM v4 RNN-T показывает текст прямо во время записи.' : 'GigaAM v4 RNN-T shows text during recording.', streamInstalled ? (locale === 'ru' ? 'Установлена' : 'Installed') : (locale === 'ru' ? 'Не установлена · 239 МиБ' : 'Not installed · 239 MiB'), draftControls)}
+						{@render settingRow(locale === 'ru' ? 'Разметка говорящих' : 'Speaker labels', locale === 'ru' ? 'Определяет, кто говорит в готовой записи.' : 'Identifies speakers in a completed recording.', diarizationModel ? (locale === 'ru' ? 'Установлена' : 'Installed') : (locale === 'ru' ? 'Не установлена · 27 МБ' : 'Not installed · 27 MB'), speakerControls)}
+					{/if}
+				</div>
+				{#if modelDirectory}<p class="model-location">{locale === 'ru' ? 'Папка модели GigaAM' : 'GigaAM model folder'}: <code>{modelDirectory}</code></p>{/if}
+{:else}<div class="summary-settings"><label>{locale === 'ru' ? 'Источник' : 'Provider'}<Dropdown variant="select" label={locale === 'ru' ? 'Источник суммаризации' : 'Summary source'} value={summarySource} items={[{value:'ollama',label:'Ollama · local'},{value:'gguf',label:'GGUF · local'},{value:'api',label:'OpenAI-compatible API'}]} onchange={(value) => { summarySource = value; saveSettings(); if (value === 'ollama') void refreshOllamaModels(); }} /></label>
 {#if summarySource === 'ollama'}<div class="summary-settings-row"><label>{locale === 'ru' ? 'Модель Ollama' : 'Ollama model'}<input type="search" bind:value={summaryModelSearch} placeholder={locale === 'ru' ? 'Поиск модели' : 'Search models'} /><Dropdown variant="select" label={locale === 'ru' ? 'Модель Ollama' : 'Ollama model'} value={ollamaModel} items={[...new Set([ollamaModel,...ollamaModels.filter((model) => model.toLowerCase().includes(summaryModelSearch.toLowerCase()))])].filter(Boolean).map((model) => ({value:model,label:model}))} onchange={(value) => { ollamaModel = value; saveSettings(); }} /></label><button class="ghost" onclick={() => void refreshOllamaModels()}>{locale === 'ru' ? 'Обновить' : 'Refresh'}</button></div>{/if}
 {#if summarySource === 'gguf'}<div class="summary-settings-row"><label>{locale === 'ru' ? 'Файл модели' : 'Model file'}<input readonly value={ggufPath} placeholder=".gguf" /></label><button class="ghost" onclick={() => void pickGguf()}>{locale === 'ru' ? 'Выбрать' : 'Choose'}</button></div><div class="summary-settings-row"><span>{locale === 'ru' ? 'Локальный движок llama.cpp' : 'Local llama.cpp engine'}</span><button class="ghost" disabled={runtimeInstalling} onclick={() => void installGgufRuntime()}>{locale === 'ru' ? 'Установить runtime' : 'Install runtime'}</button></div><small>{locale === 'ru' ? 'Runtime запускает выбранную GGUF-модель локально; устанавливается отдельно и не нужен для Ollama.' : 'The runtime runs the chosen GGUF model locally; it is not needed for Ollama.'}</small>{#if managedGgufPath}<div class="summary-settings-row"><span>{locale === 'ru' ? 'Qwen3-4B установлена' : 'Qwen3-4B installed'}</span><button class="ghost" onclick={() => { ggufPath = managedGgufPath ?? ''; saveSettings(); }}>{locale === 'ru' ? 'Выбрать' : 'Use'}</button></div>{:else}<button class="ghost" disabled={runtimeInstalling} onclick={() => void downloadGgufModel()}>{locale === 'ru' ? 'Скачать Qwen3-4B · 2,5 ГБ' : 'Download Qwen3-4B · 2.5 GB'}</button>{/if}{#if modelProgress}<div role="status"><progress max={modelProgress.total} value={modelProgress.downloaded}></progress> {Math.floor(100 * modelProgress.downloaded / modelProgress.total)}%</div>{/if}{/if}
 {#if summarySource === 'api'}<label>API URL<input value={summaryEndpoint} onchange={(event) => { summaryEndpoint = event.currentTarget.value; saveSettings(); }} /></label><label>API key<input type="password" autocomplete="off" bind:value={summaryApiKey} onchange={(event) => { summaryApiKey = event.currentTarget.value; void saveApiKey(); }} placeholder={locale === 'ru' ? 'Сохранённый ключ используется, если поле пустое' : 'Leave blank to use saved key'} /></label><button class="ghost" disabled={summaryApiChecking} onclick={() => void checkSummaryApi()}>{locale === 'ru' ? 'Проверить подключение и получить модели' : 'Check connection and load models'}</button><label>{locale === 'ru' ? 'Модель' : 'Model'}<input type="search" bind:value={summaryModelSearch} placeholder={locale === 'ru' ? 'Поиск модели' : 'Search models'} /><Dropdown variant="select" label={locale === 'ru' ? 'Модель API' : 'API model'} value={summaryModel} items={[{value:'',label:locale === 'ru' ? 'Выберите модель' : 'Choose a model'}, ...[...new Set([summaryModel,...summaryApiModels.filter((model) => model.toLowerCase().includes(summaryModelSearch.toLowerCase()))])].filter(Boolean).map((model) => ({value:model,label:model}))]} onchange={(value) => { summaryModel = value; saveSettings(); }} /></label><small>{locale === 'ru' ? 'Текст будет отправлен на указанный сервер. Ключ сохраняется в системном хранилище.' : 'The transcript is sent to the selected server. The key is stored in the system credential store.'}</small>{/if}</div>{/if}</div></main>{:else if !driveBrowserOpen}<main ondragover={(event) => { if (browserMode) event.preventDefault(); }} ondrop={(event) => void dropBrowserFiles(event)}>
-		{#if !browserMode && sidebarMode !== 'files'}
-			<div class="stream-draft">
-				{#if recording && streamDraft[0]}<p><strong>{locale === 'ru' ? 'Микрофон' : 'Microphone'}:</strong> {streamDraft[0].slice(-650)}</p>{/if}
-				{#if recording && streamDraft[1]}<p><strong>{locale === 'ru' ? 'Система' : 'System'}:</strong> {streamDraft[1].slice(-650)}</p>{/if}
-			</div>
-		{/if}
 		{#if recording}<div class="live-strip"><strong>REC</strong><span>{new Date(Math.max(0, paused ? pausedElapsed : uiNow - liveStarted)).toISOString().slice(11,19)}</span>{#if paused}<span class="pause-blink">{locale === 'ru' ? 'Пауза' : 'Paused'}</span>{/if}{#if !modelReady}<span>{locale === 'ru' ? 'Загрузка модели…' : 'Loading model…'}</span>{:else}<span>MIC <i style={`--level:${Math.min(1,micLevel*4)}`}></i></span><span>SYS <i style={`--level:${Math.min(1,systemLevel*4)}`}></i></span>{/if}</div>{/if}
 		{#if selected}
 			<div class="document-head"><div class="document-title">{#if editingNameId === selected.id && editingNamePlace === 'header'}<input class="title-rename rename-input" data-place="header" bind:value={editingName} onkeydown={(event) => { if (event.key === 'Enter') void commitRename(); if (event.key === 'Escape') { editingNameId = ''; editingNamePlace = ''; } }} onblur={() => void commitRename()} />{:else}<h1><button class="title-button" onclick={() => beginRename(selected, 'header')} title={locale === 'ru' ? 'Переименовать' : 'Rename'}>{selected.source_filename}</button></h1>{/if}</div><div class="document-meta"><p><span>{selected.status === 'completed' ? duration(selected.duration_seconds) : `${statuses[locale][selected.status]}${selected.total_chunks ? ` · ${selected.completed_chunks} / ${selected.total_chunks}` : ''}`}{friendlyError(selected) ? ` · ${friendlyError(selected)}` : ''}</span>{#if selectedPath}<button class="path-link" title={locale === 'ru' ? 'Показать файл' : 'Show file'} onclick={() => void reveal(selectedPath)}>{selectedPath}</button>{/if}</p></div>{#if selected.status !== 'completed' && selected.total_chunks}<progress class="transcribe-progress" max={selected.total_chunks} value={selected.completed_chunks}></progress>{:else if audioSrc}<div class="player-row">{#key audioSrc}<audio bind:this={audio} src={browserMode ? audioSrc : convertFileSrc(audioSrc)} ontimeupdate={() => playhead = audio?.currentTime ?? 0} onloadedmetadata={updatePlaybackDuration} ondurationchange={updatePlaybackDuration} onplay={() => audioPaused = false} onpause={() => audioPaused = true} onerror={audioFailed} controls></audio>{/key}{#if mixing}<span class="mix-hint">{locale === 'ru' ? 'Готовим общий звук…' : 'Preparing mixed audio…'}</span>{/if}</div>{/if}</div>
@@ -1394,7 +1396,18 @@
 					{/if}</div></div>
 				{/each}
 				{/if}
-				{#if !segments.length}{#if selected.status === 'completed'}<div class="empty-transcript"><p>{locale === 'ru' ? 'В записи не найдена речь: сегментов нет. Если аудио не пустое, нажмите «Повторить» для перезапуска распознавания.' : 'No speech found in this recording. If the audio is not empty, press Retry to re-run recognition.'}</p></div>{:else}<div class="processing"><span></span><p>{statuses[locale][selected.status]}</p></div>{/if}{/if}
+				{#if recording && streamDraft && streamDraft[0] === selected.id}
+					{#each streamDraft[1] as draft, track (track)}
+						{#if draft.trim()}
+							<div class="segment pending-phrase" aria-label={locale === 'ru' ? 'Фраза распознаётся' : 'Phrase in progress'}>
+								<span aria-hidden="true"></span>
+								<small>{track === 0 ? (locale === 'ru' ? 'Микрофон' : 'Microphone') : (locale === 'ru' ? 'Система' : 'System')}</small>
+								<div class="seg-body"><p class="seg-text">{draft.trim()}</p></div>
+							</div>
+						{/if}
+					{/each}
+				{/if}
+				{#if !segments.length && !(recording && streamDraft?.[0] === selected.id && streamDraft[1].some((text) => text.trim()))}{#if selected.status === 'completed'}<div class="empty-transcript"><p>{locale === 'ru' ? 'В записи не найдена речь: сегментов нет. Если аудио не пустое, нажмите «Повторить» для перезапуска распознавания.' : 'No speech found in this recording. If the audio is not empty, press Retry to re-run recognition.'}</p></div>{:else}<div class="processing"><span></span><p>{statuses[locale][selected.status]}</p></div>{/if}{/if}
 			</div></section>
 			<footer><div class="export">{#if !browserMode}<div class="view-switch" role="group" aria-label={locale === 'ru' ? 'Раздел записи' : 'Recording view'} style={`--view-index:${commentsMode ? 2 : summaryMode ? 1 : 0}`}><span class="view-indicator" aria-hidden="true"></span><button aria-pressed={!summaryMode && !commentsMode} onclick={() => { summaryMode = false; commentsMode = false; }}>{locale === 'ru' ? 'Распознавание' : 'Transcription'}</button><button aria-pressed={summaryMode && !commentsMode} onclick={() => { summaryMode = true; commentsMode = false; }}>{locale === 'ru' ? 'Саммари' : 'Summary'}</button><button aria-pressed={commentsMode} onclick={() => { commentsMode = true; summaryMode = false; }}>{locale === 'ru' ? 'Комментарии' : 'Comments'}</button></div>{/if}<div class="tools">{#if commentsMode}{:else if summaryMode}<button class="primary" disabled={summaryBusy || !segments.length || recording} onclick={() => void summarizeLocal()}>{locale === 'ru' ? 'Суммаризовать' : 'Summarize'}</button>{:else if ['queued', 'failed', 'cancelled', 'interrupted', 'completed'].includes(selected.status)}{#if browserMode}<button class="primary" onclick={() => void action(selected.status === 'queued' ? 'start_transcription' : 'retry_transcription', selected.id)}>{t.start}</button>{:else}<Dropdown variant="primary" label={t.start}>{#snippet trigger()}{t.start} <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg>{/snippet}<button onclick={() => void action(selected.status === 'queued' ? 'start_transcription' : 'retry_transcription', selected.id)}>{t.start}</button><button onclick={() => void transcribeWithDiarization()}>{locale === 'ru' ? 'Распознать с диаризацией' : 'Transcribe with diarization'}</button></Dropdown>{/if}{/if}</div><Dropdown label={t.export}>{#snippet trigger()}{t.export} <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg>{/snippet}<button onclick={() => void exportResult()}>{locale === 'ru' ? 'В файл' : 'To file'}</button><button onclick={() => summaryMode ? void copyTranscriptText(summaryText) : void copyTranscript()}>{t.copy}</button></Dropdown></div><div class="danger">{#if summaryMode && summaryBusy && summaryTaskId === selected.id}<button disabled={summaryStopping} onclick={() => void stopSummary()}>{locale === 'ru' ? 'Стоп' : 'Stop'}</button>{:else if !summaryMode && ['preparing', 'transcribing'].includes(selected.status)}<button onclick={() => void action('cancel_transcription', selected.id)}>{locale === 'ru' ? 'Стоп' : 'Stop'}</button>{:else if !summaryMode && !['queued', 'preparing', 'transcribing'].includes(selected.status)}<button disabled={recording || busy || !segments.length} onclick={() => confirmClear = true}>{locale === 'ru' ? 'Очистить' : 'Clear'}</button>{/if}</div></footer>
 		{:else}
@@ -1431,11 +1444,52 @@
 	</div>
 {/snippet}
 
+{#snippet settingRow(label: string, description: string, status: string, controls: import('svelte').Snippet)}
+	<div class="setting-row">
+		<div class="setting-copy" title={description}><strong>{label}</strong><span>{description}</span><small>{status}</small></div>
+		<div class="setting-controls">{@render controls()}</div>
+	</div>
+{/snippet}
+{#snippet finalControls()}
+	<select aria-label={locale === 'ru' ? 'Модель распознавания' : 'Recognition model'} disabled={browserMode} value={useV4 ? 'v4' : 'v3'} onchange={(event) => selectRecognitionModel(event.currentTarget.value)}>
+		<option value="v3">GigaAM v3 CTC</option><option value="v4">GigaAM v4 CTC</option>
+	</select>
+	{#if !model.installed && !browserMode}<button class="ghost" disabled={model.downloading} onclick={downloadRecognitionModel}>{model.downloading ? (locale === 'ru' ? 'Загрузка…' : 'Downloading…') : (locale === 'ru' ? 'Скачать' : 'Download')}</button>{/if}
+{/snippet}
+{#snippet phraseControls()}
+	<label class="setting-switch"><input type="checkbox" aria-label={locale === 'ru' ? 'Объединять фрагменты фраз' : 'Join phrase fragments'} checked={sentenceView} onchange={(event) => { sentenceView = event.currentTarget.checked; saveSettings(); }} /><span>{sentenceView ? (locale === 'ru' ? 'Включено' : 'On') : (locale === 'ru' ? 'Выключено' : 'Off')}</span></label>
+{/snippet}
+{#snippet draftControls()}
+	<label class="setting-switch"><input type="checkbox" aria-label={locale === 'ru' ? 'Потоковый черновик' : 'Streaming draft'} checked={streaming} disabled={recording} onchange={(event) => streaming = event.currentTarget.checked} /><span>{streaming ? (locale === 'ru' ? 'Включено' : 'On') : (locale === 'ru' ? 'Выключено' : 'Off')}</span></label>
+	{#if !streamInstalled}<button class="ghost" disabled={streamInstalling} onclick={installStreaming}>{streamInstalling ? (locale === 'ru' ? 'Загрузка…' : 'Downloading…') : (locale === 'ru' ? 'Скачать' : 'Download')}</button>{/if}
+{/snippet}
+{#snippet speakerControls()}
+	{#if !diarizationModel}<button class="ghost" disabled={diarizationBusy} onclick={downloadDiarizationModel}>{diarizationBusy ? (locale === 'ru' ? 'Загрузка…' : 'Downloading…') : (locale === 'ru' ? 'Скачать' : 'Download')}</button>{/if}
+{/snippet}
+
 <style>
 	.settings-page { overflow: hidden; }
 	.settings-navigation { min-height: 48px; flex: none; border-bottom: 1px solid #8884; }
 	.settings-content { min-height: 0; overflow: auto; padding: 18px 19px; }
-	.model-setting { display: grid; gap: 6px; justify-items: start; }
+	.settings-list { max-width: 760px; border-block: 1px solid #87958a55; }
+	.setting-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 16px; padding: 14px 0; font-size: 13px; }
+	.setting-row + .setting-row { border-top: 1px solid #87958a44; }
+	.setting-copy { display: grid; gap: 4px; }
+	.setting-copy strong { font-size: 14px; font-weight: 650; }
+	.setting-copy span, .setting-copy small { opacity: .8; }
+	.setting-copy small { font-size: 12px; }
+	.settings-content .summary-settings { max-width: 760px; font-size: 13px; }
+	.settings-content .summary-settings label { font-size: 13px; font-weight: 600; }
+	.settings-content .summary-settings > button { justify-self: start; }
+	.settings-content .summary-settings input { min-height: 34px; font-weight: 400; }
+	.setting-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+	.setting-controls select { min-height: 34px; padding-inline: 8px; border: 1px solid #87958a88; border-radius: 8px; background: transparent; color: inherit; font: inherit; color-scheme: light dark; }
+	.setting-switch { display: inline-flex; align-items: center; gap: 8px; min-height: 34px; cursor: pointer; }
+	.setting-switch input { margin: 0; accent-color: #28705a; }
+	.pending-phrase { border-inline-start: 2px solid #6e9a86 !important; }
+	.pending-phrase small { grid-column: 2; overflow-wrap: anywhere; padding-top: 8px; }
+	.pending-phrase .seg-text { cursor: auto; opacity: .78; }
+	@media (max-width: 650px) { .setting-row { grid-template-columns: 1fr; gap: 8px; } .setting-controls { justify-content: start; } }
 	.header-actions button[aria-pressed="true"] { box-shadow: inset 0 -3px currentColor; }
 
 	.drive-layout { grid-column:1/-1; display:grid; grid-template-columns:var(--sidebar-width) max-content minmax(0,1fr); grid-template-rows:54px minmax(0,1fr) auto; padding-inline:0; }
