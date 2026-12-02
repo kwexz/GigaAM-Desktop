@@ -10,6 +10,8 @@ Release assets include a Windows x64 installer and portable executable. A signed
 
 ![GigaAM Desktop showing history, a mixed recording player, and an editable per-track transcript](docs/screenshot.jpg)
 
+[Исследования: распознавание, кодеки и диаризация](README.ru.md#исследования)
+
 ## What is implemented
 
 - Import supported audio and video, including Ogg/Opus (`.opus`), WAV, MP3, FLAC, WebM and MP4, or drag files into the app. Support depends on the container and audio codec.

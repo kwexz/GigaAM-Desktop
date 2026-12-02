@@ -846,6 +846,13 @@ const V4_VERSION: &str = "v4_e2e_ctc.int8";
 struct V4Models(ModelManager);
 
 #[tauri::command]
+async fn stream_model_installed(app: tauri::AppHandle) -> Result<bool, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("models-stream");
+    tauri::async_runtime::spawn_blocking(move || model_manager::stream_verified(&dir))
+        .await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 async fn download_stream_model(app: tauri::AppHandle) -> Result<(), String> {
     static INSTALL: Mutex<()> = Mutex::new(());
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("models-stream");
@@ -1492,6 +1499,9 @@ fn start_live(
             log("model load FAILED");
             return;
         };
+        if let Some(enabled) = store.lock().ok().and_then(|store| store.phrase_recognition().ok()) {
+            queue::FileProcessor::set_phrase_recognition(&mut processor, enabled);
+        }
         log(&format!(
             "model load done in {}s",
             load_started.elapsed().as_secs()
@@ -2114,6 +2124,7 @@ pub fn run() {
             v4_model_status,
             download_v4_model,
             download_stream_model,
+            stream_model_installed,
             cancel_v4_model_download,
             model_directory,
             load_summary_settings,
