@@ -423,7 +423,8 @@
 	}
 	async function createFolder() {
 		if (!folderName.trim()) return;
-		await persistOrganization([...organization, { id: crypto.randomUUID(), kind: 'folder', parent_id: currentFolder, name: folderName.trim(), position: organization.length }]);
+		const folder: OrganizationNode = { id: crypto.randomUUID(), kind: 'folder', parent_id: currentFolder, name: folderName.trim(), position: 0 };
+		await persistOrganization(moveNode([...organization, folder], folder.id, folder.parent_id, 0));
 		folderName = '';
 	}
 	async function moveOrganization(id: string, parent: string | null, index = organization.length) {
@@ -1269,11 +1270,11 @@
 	});
 </script>
 
-{#snippet speakerMeta(segment: Segment)}
-	<div class="speaker-meta"><div class="speaker-column-resizer" role="separator" tabindex="0" aria-orientation="vertical" aria-label={locale === 'ru' ? 'Изменить ширину колонки говорящего' : 'Resize speaker column'} aria-valuemin={58} aria-valuemax={300} aria-valuenow={speakerWidth} onpointerdown={startSpeakerResize} ondblclick={() => setSpeakerWidth(120)} onkeydown={(event) => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); setSpeakerWidth(speakerWidth + (event.key === 'ArrowRight' ? 10 : -10)); } }}></div><time>{time(segment.start_seconds)}</time>
+{#snippet speakerMeta(segment: Segment, readOnly?: boolean)}
+	<div class="speaker-meta"><div class="speaker-column-resizer" role="separator" tabindex="0" aria-orientation="vertical" aria-label={locale === 'ru' ? 'Изменить ширину колонки говорящего' : 'Resize speaker column'} aria-valuemin={58} aria-valuemax={300} aria-valuenow={speakerWidth} onpointerdown={startSpeakerResize} ondblclick={() => setSpeakerWidth(120)} onkeydown={(event) => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); setSpeakerWidth(speakerWidth + (event.key === 'ArrowRight' ? 10 : -10)); } }}></div><time>{readOnly ? '—' : time(segment.start_seconds)}</time>
 		{#if segment.speaker_id || segment.source_track !== 'file'}
-			{#if speakerEditing === segment.id}<input use:focusEditor aria-label={locale === 'ru' ? 'Имя говорящего' : 'Speaker name'} bind:value={speakerDraft} onblur={() => void saveSpeaker(segment)} onkeydown={(event) => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); void saveSpeaker(segment); } else cancelEdit(event, () => speakerEditing = ''); }} />
-			{:else if !browserMode}<button class="speaker-name" onclick={() => { speakerEditing = segment.id; speakerDraft = speakerLabel(segment); }}>{speakerLabel(segment)}</button>
+			{#if !readOnly && speakerEditing === segment.id}<input use:focusEditor aria-label={locale === 'ru' ? 'Имя говорящего' : 'Speaker name'} bind:value={speakerDraft} onblur={() => void saveSpeaker(segment)} onkeydown={(event) => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); void saveSpeaker(segment); } else cancelEdit(event, () => speakerEditing = ''); }} />
+			{:else if !readOnly && !browserMode}<button class="speaker-name" onclick={() => { speakerEditing = segment.id; speakerDraft = speakerLabel(segment); }}>{speakerLabel(segment)}</button>
 			{:else}<span class="speaker-name">{speakerLabel(segment)}</span>{/if}
 		{/if}
 	</div>
@@ -1450,9 +1451,9 @@
 				{#if recording && streamDraft && streamDraft[0] === selected.id}
 					{#each streamDraft[1] as draft, track (track)}
 						{#if draft.trim()}
-							<div class="segment pending-phrase" aria-label={locale === 'ru' ? 'Фраза распознаётся' : 'Phrase in progress'}>
-								<span aria-hidden="true"></span>
-								<small>{track === 0 ? (locale === 'ru' ? 'Микрофон' : 'Microphone') : (locale === 'ru' ? 'Система' : 'System')}</small>
+							<div class="segment" aria-label={locale === 'ru' ? 'Фраза распознаётся' : 'Phrase in progress'}>
+								<button class="seg-play" aria-label={locale === 'ru' ? 'Прослушивание пока недоступно' : 'Playback is not yet available'} disabled><span class="play-triangle" aria-hidden="true">▶</span></button>
+								{@render speakerMeta({ id: '', index: track, start_seconds: 0, end_seconds: 0, text: draft, source_track: track === 0 ? 'microphone' : 'system' }, true)}
 								<div class="seg-body"><p class="seg-text">{draft.trim()}</p></div>
 							</div>
 						{/if}
@@ -1576,9 +1577,6 @@
 	.setting-controls select { min-height: 34px; padding-inline: 8px; border: 1px solid #87958a88; border-radius: 8px; background: transparent; color: inherit; font: inherit; color-scheme: light dark; }
 	.setting-switch { display: inline-flex; align-items: center; gap: 8px; min-height: 34px; cursor: pointer; }
 	.setting-switch input { margin: 0; accent-color: #28705a; }
-	.pending-phrase { border-inline-start: 2px solid #6e9a86 !important; }
-	.pending-phrase small { grid-column: 2; overflow-wrap: anywhere; padding-top: 8px; }
-	.pending-phrase .seg-text { cursor: auto; opacity: .78; }
 	@media (max-width: 650px) { .setting-row { grid-template-columns: 1fr; gap: 8px; } .setting-controls { justify-content: start; } }
 	.header-actions button[aria-pressed="true"] { box-shadow: inset 0 -3px currentColor; }
 

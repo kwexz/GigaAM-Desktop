@@ -20,13 +20,18 @@ use crate::backup_files::{self, Manifest};
 const REDIRECT: &str = "http://127.0.0.1:49173/callback";
 const API: &str = "https://cloud-api.yandex.net/v1/disk/resources";
 const ROOT: &str = "app:/gigaam-library-v2";
+const DEFAULT_CLIENT_ID: &str = "f0ba01c8d8934df09052536909bd44fb";
 
-fn client_id() -> Result<String> {
+fn client_id() -> String {
     std::env::var("GIGAAM_YANDEX_CLIENT_ID")
         .ok()
-        .or_else(|| option_env!("GIGAAM_YANDEX_CLIENT_ID").map(str::to_owned))
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| anyhow!("Не задан Client ID Яндекс.Диска (GIGAAM_YANDEX_CLIENT_ID)"))
+        .or_else(|| {
+            option_env!("GIGAAM_YANDEX_CLIENT_ID")
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_owned())
 }
 
 fn credential() -> Result<keyring::Entry> {
@@ -56,7 +61,7 @@ fn http() -> Result<Client> {
 }
 
 pub fn connect(open: impl FnOnce(String) -> Result<()>) -> Result<()> {
-    let id = client_id()?;
+    let id = client_id();
     let listener =
         TcpListener::bind("127.0.0.1:49173").map_err(|_| anyhow!("Порт OAuth 49173 занят"))?;
     listener.set_nonblocking(true)?;

@@ -119,7 +119,9 @@ describe('GigaAM page', () => {
 		const row = (await screen.findByText('Текущая фраза')).closest('.segment')!;
 		const pane = row.closest<HTMLElement>('.transcript')!;
 		expect(pane).toBeTruthy();
-		expect(row.querySelector('button, textarea')).toBeNull();
+		expect(row.querySelector('.seg-pencil, textarea, input')).toBeNull();
+		expect(row.querySelector('.seg-play')).toBeDisabled();
+		expect(row.querySelector('.speaker-meta .speaker-name')).toHaveTextContent('Микрофон');
 		let height = 500;
 		let top = 100;
 		Object.defineProperties(pane, {
@@ -606,6 +608,11 @@ describe('GigaAM page', () => {
 			nodes: [expect.objectContaining({ kind: 'folder', name: 'Folder', parent_id: null })], previous: []
 		}));
 		expect(await screen.findByRole('button', { name: '📁 Folder' })).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Создать папку' }));
+		await fireEvent.input(screen.getByRole('textbox', { name: 'Название папки' }), { target: { value: 'New folder' } });
+		await fireEvent.click(screen.getByRole('button', { name: /^Создать$/ }));
+		await screen.findByRole('button', { name: '📁 New folder' });
+		expect(screen.getAllByRole('treeitem')[0]).toHaveTextContent('New folder');
 	});
 
 	it('browser shell loads history without invoking Desktop IPC', async () => {
