@@ -7,8 +7,10 @@
 	import { onMount } from 'svelte';
 
 	let { yandex = false, connected, locale, tab = 'settings', onprogress, describe }: { yandex?: boolean; connected: boolean; locale: string; tab?: 'settings' | 'progress'; onprogress?: (progress: BackupProgress) => void; describe?: (path: string) => string } = $props();
-	type Status = { yandex?: boolean; automatic: boolean; running: boolean; pending_backup?: boolean; last_success_ms: number | null; error: string | null; progress?: BackupProgress };
+	type Status = { yandex?: boolean; automatic: boolean; yandex_automatic?: boolean; running: boolean; pending_backup?: boolean; last_success_ms: number | null; yandex_last_success_ms?: number; error: string | null; progress?: BackupProgress };
 	let status = $state<Status>();
+	let automatic = $derived((yandex ? status?.yandex_automatic : status?.automatic) ?? false);
+	let lastSuccess = $derived(yandex ? status?.yandex_last_success_ms : status?.last_success_ms);
 	let saving = $state(false);
 	let restoring = $state(false);
 	let prepared = $state<string>();
@@ -27,7 +29,7 @@
 	async function setAutomatic(enabled: boolean) {
 		error = '';
 		try {
-			await invoke('library_backup_set_automatic', { enabled });
+			await invoke('library_backup_set_automatic', yandex ? { enabled, yandex } : { enabled });
 			await refresh();
 		} catch (failure) { error = String(failure); }
 	}
@@ -65,7 +67,7 @@
 <section class:compact={tab === 'progress'} aria-label={locale === 'ru' ? 'Бекап библиотеки' : 'Library backup'}>
 	{#if tab === 'settings'}
 	<h2>{locale === 'ru' ? 'Бекап библиотеки' : 'Library backup'}</h2>
-{#if !yandex}	<label><input type="checkbox" checked={status?.automatic ?? false} disabled={!status || (!connected && !status.automatic)} onchange={(event) => void setAutomatic(event.currentTarget.checked)} /> {locale === 'ru' ? 'Автоматический бекап' : 'Automatic backup'}</label>{/if}
+	<label><input type="checkbox" checked={automatic} disabled={!status || (!connected && !automatic)} onchange={(event) => void setAutomatic(event.currentTarget.checked)} /> {locale === 'ru' ? 'Автоматический бекап' : 'Automatic backup'}</label>
 	<button class="ghost" disabled={!connected || saving || restoring || status?.running} onclick={() => void save()}>
 		{locale === 'ru' ? 'Сохранить сейчас' : 'Save now'}
 	</button>
@@ -101,8 +103,8 @@
 		<button disabled={restoring || status?.running} onclick={() => prepared && void applyRestore(prepared)}>{locale === 'ru' ? 'Восстановить всё' : 'Restore everything'}</button>
 		<button disabled={restoring} onclick={() => prepared = undefined}>{locale === 'ru' ? 'Отмена' : 'Cancel'}</button>
 	{/if}
-	{#if !yandex && tab === 'settings' && status?.last_success_ms != null}
-		<p>{locale === 'ru' ? 'Последняя проверенная копия:' : 'Last verified backup:'} {new Date(status.last_success_ms).toLocaleString(locale)}</p>
+	{#if tab === 'settings' && lastSuccess != null}
+		<p>{locale === 'ru' ? 'Последняя проверенная копия:' : 'Last verified backup:'} {new Date(lastSuccess).toLocaleString(locale)}</p>
 	{/if}
 	{#if error || (status?.error && Boolean(status.yandex) === yandex)}<p role="alert">{error || status?.error}</p>{/if}
 	{#if !yandex && status?.automatic && !status.running && (!connected || (status.error && status.progress?.operation !== 'restore'))}

@@ -2,7 +2,7 @@
 
 Open **Backups**, select **Google Drive** or **Yandex Disk**, and choose **Settings → Connect**. Sign in to the selected provider in your browser. The desktop app already includes the public OAuth client ID for Yandex Disk.
 
-Yandex Disk supports manual library backups. It skips files with matching SHA-256 and size; an interrupted file starts over on the next attempt. Use **Prepare restore** to verify the copy before confirming replacement of the local library. Reconnect if access expires. Run backups from one device at a time per Yandex account.
+Yandex Disk supports manual and automatic library backups. Automatic backup runs while the app is open and waits for library changes to settle. Enable it again when reconnecting an account. Files with matching SHA-256 and size are skipped; an interrupted file starts over on the next attempt. Use **Prepare restore** to verify the copy before confirming replacement of the local library. The app attempts to refresh access automatically; reconnect if Yandex rejects refresh or the original connection did not store a refresh token. Run backups from one device at a time per Yandex account.
 
 ### Google Drive
 
@@ -18,7 +18,9 @@ Use **Restore everything** to prepare and verify a local copy. Confirm the switc
 
 Откройте **Резервные копии**, выберите **Google Drive** или **Яндекс.Диск** и нажмите **Настройки → Подключить**. Войдите в аккаунт в браузере. Публичный идентификатор приложения для Яндекс.Диска уже включён в GigaAM Desktop.
 
-На Яндекс.Диске доступно ручное копирование всей библиотеки. Нажмите **Сохранить сейчас**: файлы с совпадающими SHA‑256 и размером не отправляются повторно, а прерванная загрузка файла начинается с начала при следующей попытке. Для восстановления выберите **Подготовить восстановление** и подтвердите замену только после проверки. Если доступ истёк, подключите аккаунт заново. Для одного аккаунта запускайте копирование с одного устройства за раз.
+Яндекс.Диск поддерживает ручное и автоматическое копирование всей библиотеки. Автобэкап работает, пока приложение открыто, и ждёт, пока изменения в библиотеке улягутся. После переподключения аккаунта включите его снова. Файлы с совпадающими SHA‑256 и размером не отправляются повторно; прерванная загрузка отдельного файла начинается с начала. Для восстановления выберите **Подготовить восстановление** и подтвердите замену только после проверки. Приложение пытается обновить доступ автоматически. Если Яндекс отклонит запрос или старое подключение не сохранило токен обновления, подключите аккаунт заново. Для одного аккаунта запускайте копирование с одного устройства за раз.
+
+В [документации загрузки Яндекс.Диска](https://yandex.ru/dev/yandex-360/disk/rest/ru/reference/upload) упоминается `Content-Range`, но не описан способ узнать подтверждённое смещение после обрыва. Поэтому приложение повторяет отдельный файл целиком; уже проверенные файлы не отправляются заново.
 
 ### Google Drive
 

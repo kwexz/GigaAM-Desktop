@@ -145,7 +145,7 @@ describe('GigaAM page', () => {
 	it('selects Yandex in the backup header and routes save to that provider', async () => {
 		const backend = invoke.getMockImplementation()!;
 		invoke.mockImplementation(async (command: string, ...args: unknown[]) =>
-			command === 'yandex_disk_connected' ? true : backend(command, ...args));
+			command === 'yandex_disk_connected' ? true : command === 'library_backup_status' ? { automatic: true, yandex_automatic: false, running: false } : backend(command, ...args));
 		render(Page);
 		expect(screen.queryByRole('button', { name: 'Яндекс.Диск' })).not.toBeInTheDocument();
 		await fireEvent.click(await screen.findByRole('button', { name: 'Резервные копии' }));
@@ -153,6 +153,11 @@ describe('GigaAM page', () => {
 		await fireEvent.click(within(screen.getByRole('group', { name: 'Резервные копии' })).getByRole('button', { name: 'Настройки' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Сохранить сейчас' }));
 		expect(invoke).toHaveBeenCalledWith('library_backup_save_now', { yandex: true });
+		const automatic = screen.getByRole('checkbox', { name: 'Автоматический бекап' });
+		await waitFor(() => expect(automatic).toBeEnabled());
+		expect(automatic).not.toBeChecked();
+		await fireEvent.click(automatic);
+		expect(invoke).toHaveBeenCalledWith('library_backup_set_automatic', { enabled: true, yandex: true });
 	});
 	it('closes settings and Drive when a catalog recording is selected', async () => {
 		mockBackend({ items: [historyItem] });

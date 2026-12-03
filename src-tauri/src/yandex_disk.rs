@@ -21,6 +21,75 @@ const REDIRECT: &str = "http://127.0.0.1:49173/callback";
 const API: &str = "https://cloud-api.yandex.net/v1/disk/resources";
 const ROOT: &str = "app:/gigaam-library-v2";
 const DEFAULT_CLIENT_ID: &str = "f0ba01c8d8934df09052536909bd44fb";
+const TOKEN_URL: &str = "https://oauth.yandex.ru/token";
+
+#[derive(Deserialize)]
+struct Token {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_in: Option<i64>,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+struct Authorization {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_at_ms: Option<i64>,
+    client_id: String,
+}
+
+#[test]
+fn refresh_preserves_token_when_provider_does_not_rotate_it() {
+    let token = serde_json::from_str(r#"{"access_token":"new","expires_in":3600}"#).unwrap();
+    let auth = Authorization::from_token(token, "client".into(), Some("previous".into()));
+    assert_eq!(auth.access_token, "new");
+    assert_eq!(auth.refresh_token.as_deref(), Some("previous"));
+    assert!(auth.expires_at_ms.unwrap() > crate::now_ms());
+}
+
+impl Authorization {
+    fn from_token(token: Token, client_id: String, previous_refresh: Option<String>) -> Self {
+        Self {
+            access_token: token.access_token,
+            refresh_token: token.refresh_token.or(previous_refresh),
+            expires_at_ms: token
+                .expires_in
+                .map(|seconds| crate::now_ms().saturating_add(seconds.saturating_mul(1000))),
+            client_id,
+        }
+    }
+
+    fn save(&self) -> Result<()> {
+        credential()?
+            .set_password(&serde_json::to_string(self)?)
+            .map_err(|_| anyhow!("Не удалось сохранить токен Яндекс.Диска"))
+    }
+
+    fn refresh(self, client: &Client, endpoint: &str) -> Result<Self> {
+        let refresh_token = self
+            .refresh_token
+            .ok_or_else(|| anyhow!("Подключите Яндекс.Диск заново, чтобы обновить доступ"))?;
+        let response = client
+            .post(endpoint)
+            .timeout(Duration::from_secs(30))
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("client_id", &self.client_id),
+                ("refresh_token", &refresh_token),
+            ])
+            .send()
+            .map_err(|_| anyhow!("Не удалось связаться с Яндекс OAuth"))?;
+        if matches!(response.status().as_u16(), 400 | 401 | 403) {
+            return Err(anyhow!(
+                "Яндекс OAuth не обновил доступ. Подключите Яндекс.Диск заново"
+            ));
+        }
+        let token = checked(response)?
+            .json()
+            .map_err(|_| anyhow!("Некорректный ответ Яндекс OAuth"))?;
+        Ok(Self::from_token(token, self.client_id, Some(refresh_token)))
+    }
+}
 
 fn client_id() -> String {
     std::env::var("GIGAAM_YANDEX_CLIENT_ID")
@@ -118,12 +187,8 @@ pub fn connect(open: impl FnOnce(String) -> Result<()>) -> Result<()> {
             let code = params
                 .get("code")
                 .ok_or_else(|| anyhow!("Доступ к Яндекс.Диску не предоставлен"))?;
-            #[derive(Deserialize)]
-            struct Token {
-                access_token: String,
-            }
             let response = http()?
-                .post("https://oauth.yandex.ru/token")
+                .post(TOKEN_URL)
                 .timeout(Duration::from_secs(30))
                 .form(&[
                     ("client_id", id.as_str()),
@@ -145,9 +210,7 @@ pub fn connect(open: impl FnOnce(String) -> Result<()>) -> Result<()> {
             .request(reqwest::Method::GET, "", "app:/")?
             .error_for_status()
             .map_err(|_| anyhow!("Нет доступа к папке приложения Яндекс.Диска"))?;
-            credential()?
-                .set_password(&token.access_token)
-                .map_err(|_| anyhow!("Не удалось сохранить токен"))?;
+            Authorization::from_token(token, id.clone(), None).save()?;
             Ok(())
         })();
         let message = if result.is_ok() {
@@ -235,11 +298,48 @@ fn metadata_contract_distinguishes_missing_expired_and_verified_objects() {
 
 impl Disk {
     fn new() -> Result<Self> {
-        let token = credential()?
+        let stored = credential()?
             .get_password()
             .map_err(|_| anyhow!("Подключите Яндекс.Диск"))?;
+        let client = http()?;
+        // Existing installations stored only the access token.
+        let token = if stored.starts_with('{') {
+            let mut auth: Authorization = serde_json::from_str(&stored)
+                .map_err(|_| anyhow!("Подключите Яндекс.Диск заново"))?;
+            ensure!(
+                auth.client_id == client_id(),
+                "OAuth-клиент изменился. Подключите Яндекс.Диск заново"
+            );
+            let expires_soon = auth
+                .expires_at_ms
+                .is_some_and(|expires| expires <= crate::now_ms().saturating_add(60_000));
+            let rejected = if expires_soon {
+                false
+            } else {
+                let response = client
+                    .get(API)
+                    .query(&[("path", "app:/")])
+                    .header("Authorization", format!("OAuth {}", auth.access_token))
+                    .timeout(Duration::from_secs(30))
+                    .send()
+                    .map_err(|_| anyhow!("Яндекс.Диск недоступен"))?;
+                if response.status() == StatusCode::UNAUTHORIZED {
+                    true
+                } else {
+                    checked(response)?;
+                    false
+                }
+            };
+            if expires_soon || rejected {
+                auth = auth.refresh(&client, TOKEN_URL)?;
+                auth.save()?;
+            }
+            auth.access_token
+        } else {
+            stored
+        };
         Ok(Self {
-            client: http()?,
+            client,
             token,
             api: API.to_owned(),
         })
@@ -325,6 +425,21 @@ impl Disk {
             .map_err(|_| anyhow!("Некорректные метаданные Яндекс.Диска"))?;
         Ok(meta.sha256.as_deref() == Some(sha) && meta.size == Some(size))
     }
+
+    fn verify_upload(&self, path: &str, sha: &str, size: u64) -> Result<()> {
+        // A successful PUT can be HTTP 202: wait for verified metadata before publication.
+        for delay in [0, 1, 2, 4, 8, 15] {
+            if delay != 0 {
+                std::thread::sleep(Duration::from_secs(delay));
+            }
+            if self.matches(path, sha, size)? {
+                return Ok(());
+            }
+        }
+        Err(anyhow!(
+            "Яндекс.Диск не подтвердил контрольную сумму загрузки"
+        ))
+    }
 }
 
 pub fn upload(
@@ -358,10 +473,7 @@ pub fn upload(
                 "Файл изменился во время подготовки копии"
             );
             disk.put(&path, Body::sized(fs::File::open(source)?, file.size), true)?;
-            ensure!(
-                disk.matches(&path, &file.sha256, file.size)?,
-                "Яндекс.Диск не подтвердил контрольную сумму файла"
-            );
+            disk.verify_upload(&path, &file.sha256, file.size)?;
         }
         progress(&file.path, 1, 1);
     }
@@ -371,12 +483,13 @@ pub fn upload(
     if !disk.matches(&path, &hash, bytes.len() as u64)? {
         let size = bytes.len() as u64;
         disk.put(&path, bytes.into(), true)?;
-        ensure!(
-            disk.matches(&path, &hash, size)?,
-            "Яндекс.Диск не подтвердил манифест"
-        );
+        disk.verify_upload(&path, &hash, size)?;
     }
-    disk.put(&format!("{ROOT}/current"), hash.into(), true)
+    let pointer = format!("{ROOT}/current");
+    let checksum = format!("{:x}", Sha256::digest(hash.as_bytes()));
+    let size = hash.len() as u64;
+    disk.put(&pointer, hash.into(), true)?;
+    disk.verify_upload(&pointer, &checksum, size)
 }
 
 pub fn restore(

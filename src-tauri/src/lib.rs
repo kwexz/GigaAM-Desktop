@@ -187,8 +187,20 @@ async fn google_drive_disconnect() -> Result<(),String> {
 fn google_drive_connected() -> bool { google_drive::connected() }
 
 #[tauri::command]
-async fn yandex_disk_connection(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+async fn yandex_disk_connection(app: tauri::AppHandle, state: tauri::State<'_, LibraryBackupState>, enabled: bool) -> Result<(), String> {
+    let root = app.path().app_data_dir().map_err(|error| error.to_string())?;
+    let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _operation = LibraryBackupOperation::begin(&state)?;
+        // Consent to automatic uploads does not carry over to another account.
+        std::fs::write(root.join("yandex-backup-automatic"), "0").map_err(|error| error.to_string())?;
+        {
+            let mut status = state.lock().map_err(|_| "Backup status unavailable")?;
+            status.yandex_automatic = false;
+            status.yandex_connection_generation = status.yandex_connection_generation.wrapping_add(1);
+            status.yandex_last_success_ms = None;
+            status.prepared_restore = None;
+        }
         if enabled {
             yandex_disk::connect(|url| {
                 use tauri_plugin_opener::OpenerExt;
@@ -208,6 +220,10 @@ struct LibraryBackupStatus {
     progress: LibraryProgress,
     prepared_restore: Option<String>,
     automatic: bool,
+    yandex_automatic: bool,
+    #[serde(skip)]
+    yandex_connection_generation: u64,
+    yandex_last_success_ms: Option<i64>,
     running: bool,
     last_success_ms: Option<i64>,
     error: Option<String>,
@@ -253,33 +269,41 @@ async fn library_backup_save_now(app: tauri::AppHandle, state: tauri::State<'_, 
     let root = app.path().app_data_dir().map_err(|error| error.to_string())?;
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        if yandex != Some(true) { return run_library_backup(&root, &state, false); }
-        let _operation = LibraryBackupOperation::begin(&state)?;
+        if yandex == Some(true) { run_yandex_backup(&root, &state, false) }
+        else { run_library_backup(&root, &state, false) }
+    }).await.map_err(|_| "Library backup task failed")?
+}
+
+fn run_yandex_backup(root: &std::path::Path, state: &LibraryBackupState, automatic: bool) -> Result<(), String> {
+        let _operation = LibraryBackupOperation::begin(state)?;
         {
             let mut status = state.lock().map_err(|_| "Backup status unavailable")?;
+            if automatic && !status.yandex_automatic { return Err("Автобэкап Яндекс.Диска выключен".into()); }
             status.yandex = true;
             status.progress.operation = "upload";
         }
         let workspace = root.join("library-backup/yandex-capture");
-        std::fs::create_dir_all(&workspace).map_err(|error| error.to_string())?;
         let result = (|| -> anyhow::Result<()> {
+            std::fs::create_dir_all(&workspace)?;
             let store = Store::open_read_only(&root.join("gigaam.sqlite3"))?;
             anyhow::ensure!(!store.has_active()?, "Дождитесь завершения записи и распознавания");
             let capture = workspace.join(new_id());
             std::fs::create_dir(&capture)?;
             let result = (|| {
-                let inventory = store.backup_inventory(&root, &capture)?;
+                let inventory = store.backup_inventory(root, &capture)?;
                 let manifest = backup_files::Manifest::from_sources(&inventory)?;
                 let sources: Vec<_> = inventory.into_iter().map(|(_, path)| path).collect();
-                yandex_disk::upload(&manifest, &sources, &mut |path, done, total| library_progress(&state, path, done, total))
+                yandex_disk::upload(&manifest, &sources, &mut |path, done, total| library_progress(state, path, done, total))
             })();
             let _ = std::fs::remove_dir_all(capture);
             result
         })().map_err(|error| error.to_string());
-        if let Err(error) = &result { state.lock().map_err(|_| "Backup status unavailable")?.error = Some(error.clone()); }
+        let mut status = state.lock().map_err(|_| "Backup status unavailable")?;
+        match &result {
+            Ok(()) => status.yandex_last_success_ms = Some(now_ms()),
+            Err(error) => status.error = Some(error.clone()),
+        }
         result
-    })
-        .await.map_err(|_| "Library backup task failed")?
 }
 
 #[tauri::command]
@@ -440,12 +464,16 @@ impl Drop for LibraryBackupOperation<'_> {
 }
 
 #[tauri::command]
-fn library_backup_set_automatic(app: tauri::AppHandle, state: tauri::State<'_, LibraryBackupState>, enabled: bool) -> Result<(), String> {
+fn library_backup_set_automatic(app: tauri::AppHandle, state: tauri::State<'_, LibraryBackupState>, enabled: bool, yandex: Option<bool>) -> Result<(), String> {
     let root = app.path().app_data_dir().map_err(|error| error.to_string())?;
     let mut status = state.lock().map_err(|_| "Backup status unavailable")?;
-    let path = root.join("library-backup-automatic");
+    if yandex == Some(true) && enabled && (status.running || !yandex_disk::connected()) {
+        return Err("Подключите Яндекс.Диск и дождитесь завершения текущей операции".into());
+    }
+    let path = root.join(if yandex == Some(true) { "yandex-backup-automatic" } else { "library-backup-automatic" });
     std::fs::write(path, if enabled { "1" } else { "0" }).map_err(|error| error.to_string())?;
-    status.automatic = enabled;
+    if yandex == Some(true) { status.yandex_automatic = enabled; }
+    else { status.automatic = enabled; }
     Ok(())
 }
 
@@ -454,16 +482,36 @@ fn start_library_backup_worker(root: std::path::PathBuf, state: LibraryBackupSta
         let Ok(store) = Store::open_read_only(&root.join("gigaam.sqlite3")) else { return };
         let mut observed = None;
         let mut saved = None;
+        let mut yandex_observed = None;
+        let mut yandex_saved = None;
+        let mut yandex_generation = 0;
         loop {
             std::thread::sleep(std::time::Duration::from_secs(30));
             let pending = pending_library_manifest(&root).is_file();
-            let automatic = state.lock().is_ok_and(|status| status.automatic);
+            let (automatic, yandex_automatic, generation) = state.lock()
+                .map(|status| (status.automatic, status.yandex_automatic, status.yandex_connection_generation))
+                .unwrap_or_default();
+            if generation != yandex_generation {
+                yandex_observed = None;
+                yandex_saved = None;
+                yandex_generation = generation;
+            }
+            let Ok(version) = store.data_version() else { continue };
+            if yandex_automatic && yandex_disk::connected() {
+                if library_backup_due(yandex_observed, yandex_saved, version)
+                    && run_yandex_backup(&root, &state, true).is_ok() {
+                    yandex_saved = Some(version);
+                }
+                yandex_observed = Some(version);
+            } else {
+                yandex_observed = None;
+                yandex_saved = None;
+            }
             if !automatic && !pending {
                 observed = None;
                 saved = None;
                 continue;
             }
-            let Ok(version) = store.data_version() else { continue };
             if (pending || library_backup_due(observed, saved, version))
                 && google_drive::connected() && run_library_backup(&root, &state, pending).is_ok() {
                 if !pending { saved = Some(version); }
@@ -2104,7 +2152,8 @@ pub fn run() {
             let last_success_ms = std::fs::read_to_string(data_dir.join("library-backup/last-success-v2"))
                 .ok().and_then(|value| value.parse().ok());
             let automatic = std::fs::read_to_string(data_dir.join("library-backup-automatic")).is_ok_and(|value| value == "1");
-            let backup = Arc::new(Mutex::new(LibraryBackupStatus { last_success_ms, automatic, ..Default::default() }));
+            let yandex_automatic = std::fs::read_to_string(data_dir.join("yandex-backup-automatic")).is_ok_and(|value| value == "1");
+            let backup = Arc::new(Mutex::new(LibraryBackupStatus { last_success_ms, automatic, yandex_automatic, ..Default::default() }));
             start_library_backup_worker(data_dir.clone(), backup.clone());
             app.manage(backup);
             app.manage(worker);
