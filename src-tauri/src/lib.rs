@@ -243,6 +243,9 @@ fn library_progress(state: &LibraryBackupState, path: &str, done: u64, total: u6
         let progress = &mut status.progress;
         if path.is_empty() {
             progress.total = total;
+            if done == total {
+                progress.done = total;
+            }
         } else {
             // Initial inventory entries don't mark a file as active.
             if done != backup_blocks::INVENTORY_ONLY {
@@ -293,7 +296,8 @@ fn run_yandex_backup(root: &std::path::Path, state: &LibraryBackupState, automat
                 let inventory = store.backup_inventory(root, &capture)?;
                 let manifest = backup_files::Manifest::from_sources(&inventory)?;
                 let sources: Vec<_> = inventory.into_iter().map(|(_, path)| path).collect();
-                yandex_disk::upload(&manifest, &sources, &mut |path, done, total| library_progress(state, path, done, total))
+                let progress_state = state.clone();
+                yandex_disk::upload(&manifest, &sources, move |path, done, total| library_progress(&progress_state, path, done, total))
             })();
             let _ = std::fs::remove_dir_all(capture);
             result

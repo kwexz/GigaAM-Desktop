@@ -22,6 +22,43 @@ const API: &str = "https://cloud-api.yandex.net/v1/disk/resources";
 const ROOT: &str = "app:/gigaam-library-v2";
 const MIRROR: &str = "app:/gigaam-library-v2/library";
 const MIRROR_POINTER_PREFIX: &str = "library:";
+
+struct UploadReader<R, F> {
+    reader: R,
+    report: F,
+    sent: u64,
+    size: u64,
+    last_report: Instant,
+}
+
+impl<R: Read, F: FnMut(u64)> Read for UploadReader<R, F> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.reader.read(buffer)?;
+        self.sent += count as u64;
+        if self.sent == self.size || self.last_report.elapsed() >= Duration::from_millis(200) {
+            (self.report)(self.sent);
+            self.last_report = Instant::now();
+        }
+        Ok(count)
+    }
+}
+
+#[test]
+fn upload_reports_progress_before_the_entire_body_is_read() {
+    let updates = std::cell::RefCell::new(Vec::new());
+    let mut reader = UploadReader {
+        reader: &b"abcdefgh"[..],
+        report: |sent| updates.borrow_mut().push(sent),
+        sent: 0,
+        size: 8,
+        last_report: Instant::now() - Duration::from_secs(1),
+    };
+    let mut buffer = [0; 4];
+    reader.read_exact(&mut buffer).unwrap();
+    assert_eq!(*updates.borrow(), [4]);
+    reader.read_exact(&mut buffer).unwrap();
+    assert_eq!(*updates.borrow(), [4, 8]);
+}
 const DEFAULT_CLIENT_ID: &str = "f0ba01c8d8934df09052536909bd44fb";
 const TOKEN_URL: &str = "https://oauth.yandex.ru/token";
 
@@ -352,6 +389,7 @@ impl Disk {
             .request(method, format!("{}{suffix}", self.api))
             .header("Authorization", format!("OAuth {}", self.token))
             .query(&[("path", path)])
+            .timeout(Duration::from_secs(30))
             .send()
             .map_err(|_| anyhow!("Яндекс.Диск недоступен"))
     }
@@ -364,6 +402,7 @@ impl Disk {
         let mut request = self
             .client
             .get(format!("{}{suffix}", self.api))
+            .timeout(Duration::from_secs(30))
             .header("Authorization", format!("OAuth {}", self.token))
             .query(&[("path", path)]);
         if suffix == "/upload" {
@@ -392,13 +431,13 @@ impl Disk {
 
     fn put(&self, path: &str, body: Body, overwrite: bool) -> Result<()> {
         let url = self.link("/upload", path, overwrite)?;
-        checked(
-            self.client
-                .put(url)
-                .body(body)
-                .send()
-                .map_err(|_| anyhow!("Загрузка на Яндекс.Диск прервана"))?,
-        )?;
+        checked(self.client.put(url).body(body).send().map_err(|error| {
+            if error.is_timeout() {
+                anyhow!("Истекло время ожидания отправки файла на Яндекс.Диск")
+            } else {
+                anyhow!("Загрузка на Яндекс.Диск прервана")
+            }
+        })?)?;
         Ok(())
     }
 
@@ -447,7 +486,7 @@ impl Disk {
 pub fn upload(
     manifest: &Manifest,
     sources: &[PathBuf],
-    progress: &mut impl FnMut(&str, u64, u64),
+    progress: impl Fn(&str, u64, u64) + Send + Sync + 'static,
 ) -> Result<()> {
     manifest.validate()?;
     ensure!(
@@ -472,19 +511,45 @@ pub fn upload(
             checked(response)?;
         }
     }
-    manifest.start_progress(progress);
+    let progress = std::sync::Arc::new(progress);
+    let total = manifest
+        .files
+        .iter()
+        .try_fold(1u64, |total, file| {
+            total.checked_add(file.size)?.checked_add(1)
+        })
+        .ok_or_else(|| anyhow!("Слишком большой объём резервной копии"))?;
+    progress("", 0, total);
+    for file in &manifest.files {
+        progress(
+            &file.path,
+            crate::backup_blocks::INVENTORY_ONLY,
+            file.size + 1,
+        );
+    }
     for (file, source) in manifest.files.iter().zip(sources) {
         let path = format!("{MIRROR}/{}", file.path);
-        progress(&file.path, 0, 1);
+        let total = file.size + 1;
+        progress(&file.path, 0, total);
         if !disk.matches(&path, &file.sha256, file.size)? {
             ensure!(
                 file.matches(source)?,
                 "Файл изменился во время подготовки копии"
             );
-            disk.put(&path, Body::sized(fs::File::open(source)?, file.size), true)?;
+            let report = progress.clone();
+            let name = file.path.clone();
+            let reader = UploadReader {
+                reader: fs::File::open(source)?,
+                report: move |sent| report(&name, sent, total),
+                sent: 0,
+                size: file.size,
+                last_report: Instant::now(),
+            };
+            disk.put(&path, Body::sized(reader, file.size), true)?;
+            progress(&file.path, file.size, total);
             disk.verify_upload(&path, &file.sha256, file.size)?;
         }
-        progress(&file.path, 1, 1);
+        progress(&file.path, total, total);
     }
     let bytes = serde_json::to_vec(manifest)?;
     let hash = format!("{:x}", Sha256::digest(&bytes));
@@ -499,7 +564,9 @@ pub fn upload(
     let checksum = format!("{:x}", Sha256::digest(value.as_bytes()));
     let size = value.len() as u64;
     disk.put(&pointer, value.into(), true)?;
-    disk.verify_upload(&pointer, &checksum, size)
+    disk.verify_upload(&pointer, &checksum, size)?;
+    progress("", total, total);
+    Ok(())
 }
 
 pub fn restore(

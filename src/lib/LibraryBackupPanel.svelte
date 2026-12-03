@@ -83,6 +83,11 @@
 			{@const [done, total] = progress.files[progress.current] ?? [0, 1]}
 			{@const name = describe?.(progress.current) ?? progress.current}
 			<p role="status" title={name}><span>{name}</span><progress aria-label={`${locale === 'ru' ? 'Текущий файл' : 'Current file'}: ${name}`} max={Math.max(1, total)} value={done}></progress></p>
+			{#if yandex && progress.operation === 'upload' && total > 1}
+				<p>{done === total - 1
+					? (locale === 'ru' ? 'Ожидание ответа и проверка на Яндекс.Диске…' : 'Waiting for Yandex Disk to verify the upload…')
+					: `${(Math.min(done, total - 1) / 1048576).toFixed(1)} / ${((total - 1) / 1048576).toFixed(1)} ${locale === 'ru' ? 'МиБ' : 'MiB'}`}</p>
+			{/if}
 		{/if}
 	{:else if saving || restoring || status?.running}
 		<p role="status">{restoring || status?.progress?.operation === 'restore'
