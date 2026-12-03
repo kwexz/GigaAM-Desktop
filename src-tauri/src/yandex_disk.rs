@@ -20,6 +20,8 @@ use crate::backup_files::{self, Manifest};
 const REDIRECT: &str = "http://127.0.0.1:49173/callback";
 const API: &str = "https://cloud-api.yandex.net/v1/disk/resources";
 const ROOT: &str = "app:/gigaam-library-v2";
+const MIRROR: &str = "app:/gigaam-library-v2/library";
+const MIRROR_POINTER_PREFIX: &str = "library:";
 const DEFAULT_CLIENT_ID: &str = "f0ba01c8d8934df09052536909bd44fb";
 const TOKEN_URL: &str = "https://oauth.yandex.ru/token";
 
@@ -453,11 +455,18 @@ pub fn upload(
         "Некорректный список файлов копии"
     );
     let disk = Disk::new()?;
-    for folder in [
+    let mut folders = std::collections::BTreeSet::from([
         ROOT.to_owned(),
-        format!("{ROOT}/objects"),
+        MIRROR.to_owned(),
         format!("{ROOT}/manifests"),
-    ] {
+    ]);
+    for file in &manifest.files {
+        for (index, _) in file.path.match_indices('/') {
+            folders.insert(format!("{MIRROR}/{}", &file.path[..index]));
+        }
+    }
+    // A parent is a strict prefix of each child and sorts before it.
+    for folder in folders {
         let response = disk.request(reqwest::Method::PUT, "", &folder)?;
         if response.status() != StatusCode::CONFLICT {
             checked(response)?;
@@ -465,7 +474,7 @@ pub fn upload(
     }
     manifest.start_progress(progress);
     for (file, source) in manifest.files.iter().zip(sources) {
-        let path = format!("{ROOT}/objects/{}", file.sha256);
+        let path = format!("{MIRROR}/{}", file.path);
         progress(&file.path, 0, 1);
         if !disk.matches(&path, &file.sha256, file.size)? {
             ensure!(
@@ -486,9 +495,10 @@ pub fn upload(
         disk.verify_upload(&path, &hash, size)?;
     }
     let pointer = format!("{ROOT}/current");
-    let checksum = format!("{:x}", Sha256::digest(hash.as_bytes()));
-    let size = hash.len() as u64;
-    disk.put(&pointer, hash.into(), true)?;
+    let value = format!("{MIRROR_POINTER_PREFIX}{hash}");
+    let checksum = format!("{:x}", Sha256::digest(value.as_bytes()));
+    let size = value.len() as u64;
+    disk.put(&pointer, value.into(), true)?;
     disk.verify_upload(&pointer, &checksum, size)
 }
 
@@ -498,10 +508,12 @@ pub fn restore(
     progress: &mut impl FnMut(&str, u64, u64),
 ) -> Result<()> {
     let disk = Disk::new()?;
-    let mut hash = String::new();
+    let mut pointer = String::new();
     disk.get(&format!("{ROOT}/current"))?
-        .take(65)
-        .read_to_string(&mut hash)?;
+        .take((MIRROR_POINTER_PREFIX.len() + 65) as u64)
+        .read_to_string(&mut pointer)?;
+    let mirror_hash = pointer.strip_prefix(MIRROR_POINTER_PREFIX);
+    let hash = mirror_hash.unwrap_or(&pointer);
     ensure!(
         hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "Некорректный указатель резервной копии"
@@ -520,7 +532,12 @@ pub fn restore(
         staging,
         Some(local),
         |file, target| {
-            let response = disk.get(&format!("{ROOT}/objects/{}", file.sha256))?;
+            let path = if mirror_hash.is_some() {
+                format!("{MIRROR}/{}", file.path)
+            } else {
+                format!("{ROOT}/objects/{}", file.sha256)
+            };
+            let response = disk.get(&path)?;
             let mut output = fs::File::create(target)?;
             let written =
                 std::io::copy(&mut response.take(file.size.saturating_add(1)), &mut output)?;
