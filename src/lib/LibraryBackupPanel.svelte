@@ -1,10 +1,22 @@
 <script module lang="ts">
 	export type BackupProgress = { operation: string; current: string; total: number; done: number; files: Record<string, [number, number]> };
+	export function backupBytes(files: Iterable<[string, [number, number]]>): [number, number] {
+		let done = 0;
+		let total = 0;
+		for (const [path, [position, size]] of files) {
+			if (path === 'library.json' || path === 'verify') continue;
+			const bytes = Math.max(0, size - 1);
+			done += Math.min(position, bytes);
+			total += bytes;
+		}
+		return [done, total];
+	}
 </script>
 
 <script lang="ts">
 	import { invoke } from '@tauri-apps/api/core';
 	import { onMount } from 'svelte';
+	import BackupProgressRow from './BackupProgressRow.svelte';
 
 	let { yandex = false, connected, locale, tab = 'settings', onprogress, describe }: { yandex?: boolean; connected: boolean; locale: string; tab?: 'settings' | 'progress'; onprogress?: (progress: BackupProgress) => void; describe?: (path: string) => string } = $props();
 	type Status = { yandex?: boolean; automatic: boolean; yandex_automatic?: boolean; running: boolean; pending_backup?: boolean; last_success_ms: number | null; yandex_last_success_ms?: number; error: string | null; progress?: BackupProgress };
@@ -78,15 +90,13 @@
 	{#if tab === 'progress'}
 	{#if status?.progress?.total && Boolean(status.yandex) === yandex}
 		{@const progress = status.progress}
-		<p title={locale === 'ru' ? 'Учитываются и файлы, уже сохранённые на Диске' : 'Includes files already saved on Drive'}>{progress.operation === 'restore' ? (locale === 'ru' ? 'Восстановление' : 'Restore') : (locale === 'ru' ? 'Сверка и бекап' : 'Check and back up')} · {Math.floor(progress.done / progress.total * 100)}% <progress aria-label={locale === 'ru' ? 'Общий прогресс' : 'Overall progress'} max={progress.total} value={progress.done}></progress></p>
+		<BackupProgressRow label={locale === 'ru' ? 'Общий прогресс' : 'Overall progress'} {locale} done={progress.done} total={progress.total} bytes={progress.operation === 'upload' ? backupBytes(Object.entries(progress.files)) : undefined} />
 		{#if status.running && progress.current}
 			{@const [done, total] = progress.files[progress.current] ?? [0, 1]}
 			{@const name = describe?.(progress.current) ?? progress.current}
-			<p role="status" title={name}><span>{name}</span><progress aria-label={`${locale === 'ru' ? 'Текущий файл' : 'Current file'}: ${name}`} max={Math.max(1, total)} value={done}></progress></p>
-			{#if yandex && progress.operation === 'upload' && total > 1}
-				<p>{done === total - 1
-					? (locale === 'ru' ? 'Ожидание ответа и проверка на Яндекс.Диске…' : 'Waiting for Yandex Disk to verify the upload…')
-					: `${(Math.min(done, total - 1) / 1048576).toFixed(1)} / ${((total - 1) / 1048576).toFixed(1)} ${locale === 'ru' ? 'МиБ' : 'MiB'}`}</p>
+			<BackupProgressRow label={name} progressLabel={`${locale === 'ru' ? 'Текущий файл' : 'Current file'}: ${name}`} {locale} {done} {total} current bytes={progress.operation === 'upload' && progress.current !== 'library.json' ? backupBytes([[progress.current, [done, total]]]) : undefined} />
+			{#if progress.operation === 'upload' && total > 1 && done === total - 1}
+				<p role="status">{locale === 'ru' ? 'Ожидание ответа и проверка файла…' : 'Waiting for confirmation and verifying the file…'}</p>
 			{/if}
 		{/if}
 	{:else if saving || restoring || status?.running}
@@ -122,6 +132,5 @@
 <style>
 	.compact { display:grid; gap:2px; font-size:12px; }
 	.compact p { display:flex; gap:8px; align-items:center; margin:0; min-width:0; }
-	.compact p span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 	.compact progress { flex:none; width:90px; }
 </style>

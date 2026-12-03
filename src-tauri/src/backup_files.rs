@@ -112,6 +112,18 @@ impl Manifest {
             progress(&file.path, INVENTORY_ONLY, 1);
         }
     }
+
+    /// Reserve one unit per file for verification and one for manifest publication.
+    pub fn start_upload_progress(&self, progress: &dyn Fn(&str, u64, u64)) -> Result<u64> {
+        let total = self.files.iter().try_fold(1u64, |total, file| {
+            total.checked_add(file.size)?.checked_add(1)
+        }).ok_or_else(|| anyhow::anyhow!("Backup size exceeds progress counter capacity"))?;
+        progress("", 0, total);
+        for file in &self.files {
+            progress(&file.path, INVENTORY_ONLY, file.size + 1);
+        }
+        Ok(total)
+    }
 }
 
 pub(crate) fn restore(

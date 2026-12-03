@@ -559,7 +559,7 @@ describe('GigaAM page', () => {
 			if (command === 'google_drive_connected') return true;
 			if (command === 'library_backup_status') return {
 				automatic: true, running: true, last_success_ms: null, error: null,
-				progress: { operation: 'backup', current: 'imports/tx-1.wav', total: 5, done: 2, files: { 'imports/tx-1.wav': [2, 4] } }
+				progress: { operation: 'upload', current: 'imports/tx-1.wav', total: 4194306, done: 2097152, files: { 'imports/tx-1.wav': [2097152, 4194305] } }
 			};
 			return backend(command, ...args);
 		});
@@ -568,8 +568,9 @@ describe('GigaAM page', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Резервные копии' }));
 		const file = await screen.findByRole('progressbar', { name: 'meeting.wav · tx-1.wav' });
 		expect(tree).toContainElement(file);
-		expect(file).toHaveAttribute('value', '2');
-		expect(screen.getByRole('progressbar', { name: 'Общий прогресс' })).toHaveAttribute('max', '5');
+		expect(file).toHaveAttribute('value', '2097152');
+		expect(file.parentElement).toHaveTextContent('49% · 2 / 4 МиБ');
+		expect(screen.getByRole('progressbar', { name: 'Общий прогресс' }).parentElement).toHaveTextContent('49% · 2 / 4 МиБ');
 		expect(invoke).not.toHaveBeenCalledWith('google_drive_tree');
 		const driveTabs = within(screen.getByRole('group', { name: 'Резервные копии' }));
 		await fireEvent.click(driveTabs.getByRole('button', { name: 'Настройки' }));

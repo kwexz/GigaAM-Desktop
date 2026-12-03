@@ -512,21 +512,7 @@ pub fn upload(
         }
     }
     let progress = std::sync::Arc::new(progress);
-    let total = manifest
-        .files
-        .iter()
-        .try_fold(1u64, |total, file| {
-            total.checked_add(file.size)?.checked_add(1)
-        })
-        .ok_or_else(|| anyhow!("Слишком большой объём резервной копии"))?;
-    progress("", 0, total);
-    for file in &manifest.files {
-        progress(
-            &file.path,
-            crate::backup_blocks::INVENTORY_ONLY,
-            file.size + 1,
-        );
-    }
+    let total = manifest.start_upload_progress(progress.as_ref())?;
     for (file, source) in manifest.files.iter().zip(sources) {
         let path = format!("{MIRROR}/{}", file.path);
         let total = file.size + 1;

@@ -19,7 +19,8 @@
 	import { prepareAsrUpload } from '#lib/asr-upload.ts';
 	import { clearBrowserTranscript } from '#lib/browser-storage.ts';
 	import MarkdownEditor from '#lib/MarkdownEditor.svelte';
-	import LibraryBackupPanel, { type BackupProgress } from '#lib/LibraryBackupPanel.svelte';
+	import LibraryBackupPanel, { backupBytes, type BackupProgress } from '#lib/LibraryBackupPanel.svelte';
+	import BackupProgressRow from '#lib/BackupProgressRow.svelte';
 	import { driveFolders } from '#lib/drive-folders.ts';
 	import { savedRecordingFormat, saveRecordingFormat, DEFAULT_RECORDING_FORMAT } from '#lib/recording-format.ts';
 	import { mergeBrowserOrganization } from '#lib/browser-storage.ts';
@@ -302,15 +303,16 @@
 	});
 	const backupFolders = $derived.by(() => {
 		const parents = new Map(organization.map((node) => [node.id, node.parent_id]));
-		const folders = new Map<string, [number, number]>();
+		const folders = new Map<string, [number, number, [number, number]]>();
 		for (const [id, files] of filesByRecording) {
 			const done = files.reduce((sum, [, counts]) => sum + counts[0], 0);
 			const total = files.reduce((sum, [, counts]) => sum + counts[1], 0);
+			const bytes = backupBytes(files);
 			const seen = new Set<string>();
 			for (let parent = parents.get(id); parent && !seen.has(parent); parent = parents.get(parent)) {
 				seen.add(parent);
-				const counts = folders.get(parent) ?? [0, 0];
-				folders.set(parent, [counts[0] + done, counts[1] + total]);
+				const counts = folders.get(parent) ?? [0, 0, [0, 0]];
+				folders.set(parent, [counts[0] + done, counts[1] + total, [counts[2][0] + bytes[0], counts[2][1] + bytes[1]]]);
 			}
 		}
 		return folders;
@@ -1332,8 +1334,8 @@
 				{#if node.kind === 'recording'}<button class="tree-delete" aria-label={locale === 'ru' ? 'Удалить запись' : 'Delete recording'} onclick={async () => { await selectItem(node.id); if (selectedId === node.id) requestDelete(); }}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7" /></svg></button>{/if}{#if node.kind === 'folder'}<button class="tree-delete" aria-label={locale === 'ru' ? 'Удалить папку' : 'Delete folder'} title={locale === 'ru' ? 'Удалить папку, сохранив записи' : 'Delete folder, keep recordings'} onclick={() => { deletingFolder = node.id; folderDialog = 'delete'; }}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7" /></svg></button>{/if}
 				{#if driveBrowserOpen && driveTab === 'progress'}<div class="drive-row-progress">
 					{#if node.kind === 'folder' && backupFolders.has(node.id)}
-						{@const [done, total] = backupFolders.get(node.id)!}
-						{@render backupFile(node.name, done, total, node.name)}
+						{@const [done, total, bytes] = backupFolders.get(node.id)!}
+						<BackupProgressRow label={node.name} {locale} {done} {total} bytes={backupProgress?.operation === 'upload' ? bytes : undefined} />
 					{/if}
 					{#each filesByRecording.get(node.id) ?? [] as [path, [done, total]] (path)}
 						{@render backupFile(path, done, total)}
@@ -1489,11 +1491,7 @@
 {#if confirmClear}<div class="modal-wrap"><button class="modal-backdrop" aria-label={t.cancel} onclick={() => confirmClear = false}></button><div class="modal" role="dialog" aria-modal="true" tabindex="-1" aria-label={locale === 'ru' ? 'Очистить текст' : 'Clear transcript'}><h2>{locale === 'ru' ? 'Очистить весь текст?' : 'Clear the entire transcript?'}</h2><p>{locale === 'ru' ? 'Аудиозапись останется. Удалённый текст нельзя восстановить отменой.' : 'Audio will remain. Deleted text cannot be undone.'}</p><div class="modal-actions"><button class="ghost" onclick={() => confirmClear = false}>{t.cancel}</button><button class="danger-solid" onclick={() => void clearCurrentTranscript()}>{locale === 'ru' ? 'Очистить' : 'Clear'}</button></div></div></div>{/if}
 
 {#snippet backupFile(path: string, done: number, total: number, label = backupLabel(path))}
-	<div class="drive-file" class:current={backupProgress?.current === path}>
-		<span title={path}>{label}</span>
-		<progress aria-label={label} max={Math.max(1, total)} value={total ? done : 1}></progress>
-		<span>{total ? Math.floor(done / total * 100) : 100}%</span>
-	</div>
+	<BackupProgressRow {label} {locale} {done} {total} current={backupProgress?.current === path} bytes={backupProgress?.operation === 'upload' && path in backupProgress.files && path !== 'library.json' ? backupBytes([[path, [done, total]]]) : undefined} />
 {/snippet}
 
 {#snippet summaryProviderControl()}
@@ -1598,10 +1596,6 @@
 	.drive-layout .tree-row { min-height:40px; }
 	.drive-row-progress { flex:none; width:calc(100% - var(--sidebar-width) + var(--tree-indent) - 24px); margin-inline:10px 24px; display:grid; gap:2px; min-width:0; }
 	.drive-extra { margin-inline-start:var(--sidebar-width); margin-inline-end:24px; }
-	.drive-file { display:grid; grid-template-columns:minmax(0,1fr) minmax(80px,35%) 3.5em; gap:8px; align-items:center; font-size:12px; }
-	.drive-file span:first-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-	.drive-file.current { font-weight:700; }
-	.drive-file progress { width:100%; }
 	.seg-body { position:relative; padding-inline-end:36px; }
 	.transcript .seg-body .seg-text { cursor:text; white-space:pre-wrap; overflow-wrap:anywhere; }
 	.seg-pencil { position:absolute; inset-inline-end:0; top:0; width:32px; height:32px; min-height:0; padding:0; display:grid; place-items:center; opacity:0; pointer-events:none; }

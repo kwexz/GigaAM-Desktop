@@ -253,7 +253,7 @@ fn library_progress(state: &LibraryBackupState, path: &str, done: u64, total: u6
             }
             let done = if done == backup_blocks::INVENTORY_ONLY { 0 } else { done };
             let previous = progress.files.insert(path.into(), (done, total));
-            progress.done += done.saturating_sub(previous.map_or(0, |entry| entry.0));
+            progress.done = progress.done.saturating_sub(previous.map_or(0, |entry| entry.0)).saturating_add(done);
         }
     }
 }
@@ -554,9 +554,10 @@ fn library_backup_operation_excludes_parallel_restore_and_releases_on_drop() {
 fn run_library_backup(root: &std::path::Path, state: &LibraryBackupState, resume_only: bool) -> Result<(), String> {
     let _operation = LibraryBackupOperation::begin(state)?;
     if resume_only && !pending_library_manifest(root).is_file() { return Ok(()); }
-    state.lock().map_err(|_| "Backup status unavailable")?.progress.operation = "backup";
+    state.lock().map_err(|_| "Backup status unavailable")?.progress.operation = "upload";
     let result = save_library_backup(root, |manifest, workspace, sources| {
-        google_drive::upload_whole_library(manifest, workspace, sources, &mut |path, done, total| library_progress(state, path, done, total))
+        let progress_state = state.clone();
+        google_drive::upload_whole_library(manifest, workspace, sources, move |path, done, total| library_progress(&progress_state, path, done, total))
     }).and_then(|()| {
         let verified_at = now_ms();
         let directory = root.join("library-backup");
