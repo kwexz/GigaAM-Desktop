@@ -2,7 +2,7 @@
 
 > 🇷🇺 [Документация на русском](README.ru.md)
 
-Desktop application for **local Russian speech transcription**: import audio or video, or record a microphone and system audio live. Recognition runs on-device with GigaAM v3, Silero VAD, and ONNX Runtime; after the one-time model download, transcription works without an internet connection.
+Desktop application for **local Russian speech transcription**: import audio or video, or record a microphone and system audio live. After downloading the models, GigaAM v4 can show a draft during recording and produce the final transcript offline.
 
 **Project status:** actively developed, pre-1.0 · **Platforms:** Windows x64; macOS 15+ on Apple Silicon when a macOS asset is present in the release · **[Download the latest release](https://github.com/kwexz/GigaAM-Desktop/releases/latest)**
 
@@ -16,7 +16,7 @@ Release assets include a Windows x64 installer and portable executable. A signed
 
 - Import supported audio and video, including Ogg/Opus (`.opus`), WAV, MP3, FLAC, WebM and MP4, or drag files into the app. Support depends on the container and audio codec.
 - Record the microphone, system audio, or both as separate tracks; pause/resume, adjust microphone gain, and archive audio as Ogg/Opus, FLAC, WAV, or MP3.
-- Run Silero VAD, chunking, and int8 GigaAM v3 E2E CTC locally through ONNX Runtime, with punctuation and text normalization.
+- Choose GigaAM v4 or v3 CTC for final transcripts and optionally show live drafts with v4 RNN-T. See the [model research (Russian)](docs/gigaam-v4-research.md).
 - Keep a durable SQLite queue and searchable history; interrupted jobs are marked and can be retried.
 - Play from transcript timestamps, group adjacent phrases, edit a group or individual segment, copy the transcript, and re-run recognition. Phrase timestamps are approximate model-frame boundaries; grouping and editing do not alter source audio.
 - Export TXT, SRT, WebVTT, or JSON while preserving microphone/system track labels.
