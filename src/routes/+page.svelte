@@ -469,7 +469,15 @@
 	const emptyModel = { installed: false, downloading: false, downloaded_bytes: 0, total_bytes: 1, error: null as string | null };
 	let v3Model = $state({ ...emptyModel });
 	let v4Model = $state({ ...emptyModel });
-	let useV4 = $state(typeof localStorage === 'undefined' || localStorage.getItem('gigaam-ctc-version') !== 'v3');
+	function readRecognitionPreference(key: string) {
+		try { return globalThis.localStorage?.getItem(key); }
+		catch { return null; }
+	}
+	function saveRecognitionPreference(key: string, value: string) {
+		try { globalThis.localStorage?.setItem(key, value); }
+		catch { /* The preference still applies for this session. */ }
+	}
+	let useV4 = $state(readRecognitionPreference('gigaam-ctc-version') !== 'v3');
 	let model = $derived((useV4 ? v4Model : v3Model) ?? emptyModel);
 	$effect(() => {
 		const selected = useV4;
@@ -480,10 +488,10 @@
 		}).catch(() => {});
 		return () => { active = false; };
 	});
-	let streaming = $state(typeof localStorage === 'undefined' || localStorage.getItem('gigaam-streaming') !== 'false');
+	let streaming = $state(readRecognitionPreference('gigaam-streaming') !== 'false');
 	let streamInstalling = $state(false);
 	let streamInstalled = $state(false);
-	$effect(() => { localStorage.setItem('gigaam-streaming', String(streaming)); });
+	$effect(() => { saveRecognitionPreference('gigaam-streaming', String(streaming)); });
 	let streamDraft = $state<[string, [string, string]] | null>(null);
 	let transcriptPane = $state<HTMLElement>();
 	let followTranscript = true;
@@ -518,7 +526,7 @@
 	}
 	function selectRecognitionModel(version: string) {
 		useV4 = version === 'v4';
-		localStorage.setItem('gigaam-ctc-version', version);
+		saveRecognitionPreference('gigaam-ctc-version', version);
 	}
 	function downloadRecognitionModel() {
 		if (streaming && useV4) void installStreaming();
