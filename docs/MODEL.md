@@ -1,10 +1,10 @@
 # Models and offline operation
 
-GigaAM Desktop does not commit model binaries and does not bundle them in application packages. The user explicitly starts a one-time download from the model banner. Application source and downloaded model artifacts remain separately licensed works; the repository's MIT license does not replace model licenses.
+GigaAM Desktop does not commit model binaries or bundle them with the app. In **Settings → Recognition**, choose GigaAM v3 or v4 CTC for final transcripts and optionally download v4 RNN-T for drafts during recording. Each selected model runs locally after download. Application source and downloaded model artifacts remain separately licensed works; the repository's MIT license does not replace model licenses. See the [v4 evaluation and model selection rationale](gigaam-v4-research.md).
 
 ## Pinned artifacts
 
-The authoritative manifest is `ARTIFACTS` in `src-tauri/src/model_manager.rs`.
+The authoritative manifests for v3, v4 CTC, and streaming RNN-T are in `src-tauri/src/model_manager.rs`. This table covers the original v3 download only.
 
 | Artifact | Source revision | Bytes | SHA-256 |
 | --- | --- | ---: | --- |
@@ -37,7 +37,7 @@ Internet access is required only to fetch missing model artifacts from the pinne
 
 To prepare a machine that will later be offline, install and launch a release while online, click **Download**, wait for the banner to disappear, close the app, disconnect the network, and launch it again. Import a short media file to verify the offline setup.
 
-Do not copy arbitrary files into the model directory: the exact manifest above is enforced. If transferring an already installed directory between machines, preserve `.verified` and all three files, then let the app validate it at startup.
+Do not copy arbitrary files into the model directory: the manifest for each model is enforced. If transferring an existing installation between machines, preserve the complete model directories and their `.verified` markers, then let the app validate them at startup.
 
 ## Manual integrity check
 

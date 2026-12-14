@@ -772,7 +772,7 @@ pub(crate) fn write_mono_48k_wav(samples: &[f32], output: &Path) -> Result<()> {
     Ok(())
 }
 
-fn log_mel_features(audio: &[f32]) -> Result<Array3<f32>> {
+pub(crate) fn log_mel_features(audio: &[f32]) -> Result<Array3<f32>> {
     if audio.len() < FFT_SIZE {
         bail!("audio must contain at least {FFT_SIZE} samples");
     }
@@ -1416,12 +1416,17 @@ impl NativeFileProcessor {
     }
 
     fn load_with_threads(model_dir: &Path, intra_threads: Option<usize>) -> Result<Self> {
-        if !crate::model_manager::generation_valid(model_dir) {
+        Self::load_model(model_dir, crate::model_manager::CtcModel::V3, intra_threads)
+    }
+
+    pub fn load_model(model_dir: &Path, model: crate::model_manager::CtcModel, intra_threads: Option<usize>) -> Result<Self> {
+        if !model.verified(model_dir) {
             anyhow::bail!("model generation is not verified");
         }
         let vad_path = model_dir.join("silero_vad.onnx");
         verify_silero(&vad_path)?;
-        let vocab = load_vocab(&model_dir.join("v3_e2e_ctc_vocab.txt"))?;
+        let (graph, vocabulary) = model.files();
+        let vocab = load_vocab(&model_dir.join(vocabulary))?;
         validate_vocab(&vocab)?;
         let mut asr_builder = Session::builder()?;
         let mut vad_builder = Session::builder()?;
@@ -1440,7 +1445,7 @@ impl NativeFileProcessor {
                 .map_err(|error| anyhow::anyhow!("failed to set session threads: {error:?}"))?;
         }
         Ok(Self {
-            asr: asr_builder.commit_from_file(model_dir.join("v3_e2e_ctc.int8.onnx"))?,
+            asr: asr_builder.commit_from_file(model_dir.join(graph))?,
             vad: vad_builder.commit_from_file(vad_path)?,
             vocab,
             phrase_recognition: true,

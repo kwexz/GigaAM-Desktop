@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Page from './+page.svelte';
+import { listen } from '@tauri-apps/api/event';
 import * as browserStorage from '../lib/browser-storage';
 
 const { invoke, open, save, revealItemInDir, openUrl, onDragDropEvent } = vi.hoisted(() => ({
@@ -63,6 +64,7 @@ function mockBackend(options: { installed?: boolean; items?: Item[] } = {}) {
 			case 'list_history': return items;
 			case 'load_organization': return [];
 			case 'list_queue': return [];
+			case 'v4_model_status':
 			case 'model_status': return { installed, downloading: false, downloaded_bytes: 0, total_bytes: 227_222_878, error: null };
 			case 'list_microphones': return ['Test microphone'];
 			case 'live_status': return null;
@@ -81,6 +83,97 @@ describe('GigaAM page', () => {
 		mockBackend();
 	});
 	afterEach(() => { cleanup(); });
+	it('defaults to v4 and streaming and remembers explicit overrides', async () => {
+		const view = render(Page);
+		const open = async () => fireEvent.click(await screen.findByRole('button', { name: 'Настройки' }));
+		await open();
+		const model = () => screen.getByRole('combobox', { name: 'Модель распознавания' });
+		const draft = () => screen.getByRole('checkbox', { name: 'Потоковый черновик' });
+		expect(model()).toHaveValue('v4');
+		expect(draft()).toBeChecked();
+		await fireEvent.change(model(), { target: { value: 'v3' } });
+		await fireEvent.click(draft());
+		view.unmount();
+		render(Page);
+		await open();
+		expect(model()).toHaveValue('v3');
+		expect(draft()).not.toBeChecked();
+	});
+	it('shows the current draft inside the transcript without editing controls', async () => {
+		mockBackend({ items: [historyItem] });
+		const backend = invoke.getMockImplementation()!;
+		invoke.mockImplementation(async (command: string, ...args: unknown[]) => {
+			if (command === 'start_live') return { id: historyItem.id, started_ms: Date.now() };
+			if (command === 'live_status') return { model_ready: true };
+			if (command === 'stream_model_installed') return true;
+			return backend(command, ...args);
+		});
+		render(Page);
+		await waitFor(() => expect(screen.queryByText('Требуется модель распознавания')).not.toBeInTheDocument());
+		await fireEvent.click(screen.getByRole('button', { name: 'Записать' }));
+		await fireEvent.click(screen.getByRole('button', { name: '●Запись' }));
+		await screen.findByText('Проверочный текст');
+		const handler = vi.mocked(listen).mock.calls.filter(([name]) => name === 'live-stream-draft').at(-1)?.[1];
+		expect(handler).toBeDefined();
+		handler?.({ event: 'live-stream-draft', id: 1, payload: [historyItem.id, ['Текущая фраза', '']] });
+		const row = (await screen.findByText('Текущая фраза')).closest('.segment')!;
+		const pane = row.closest<HTMLElement>('.transcript')!;
+		expect(pane).toBeTruthy();
+		expect(row.querySelector('.seg-pencil, textarea, input')).toBeNull();
+		expect(row.querySelector('.seg-play')).toBeDisabled();
+		expect(row.querySelector('.speaker-meta .speaker-name')).toHaveTextContent('Микрофон');
+		let height = 500;
+		let top = 100;
+		Object.defineProperties(pane, {
+			clientHeight: { value: 100 },
+			scrollHeight: { get: () => height },
+			scrollTop: { get: () => top, set: (value: number) => { top = Math.min(value, height - 100); } }
+		});
+		await fireEvent.scroll(pane);
+		handler?.({ event: 'live-stream-draft', id: 1, payload: [historyItem.id, ['Продолжение фразы', '']] });
+		await screen.findByText('Продолжение фразы');
+		expect(pane.scrollTop).toBe(100);
+		pane.scrollTop = 400;
+		await fireEvent.scroll(pane);
+		height = 600;
+		handler?.({ event: 'live-stream-draft', id: 1, payload: [historyItem.id, ['Новый текст', '']] });
+		await screen.findByText('Новый текст');
+		expect(pane.scrollTop).toBe(500);
+		handler?.({ event: 'live-stream-draft', id: 1, payload: [historyItem.id, ['', '']] });
+		await waitFor(() => expect(screen.queryByText('Новый текст')).not.toBeInTheDocument());
+	});
+	it('selects Yandex in the backup header and routes save to that provider', async () => {
+		const backend = invoke.getMockImplementation()!;
+		invoke.mockImplementation(async (command: string, ...args: unknown[]) =>
+			command === 'yandex_disk_connected' ? true : command === 'library_backup_status' ? { automatic: true, yandex_automatic: false, running: false } : backend(command, ...args));
+		render(Page);
+		expect(screen.queryByRole('button', { name: 'Яндекс.Диск' })).not.toBeInTheDocument();
+		await fireEvent.click(await screen.findByRole('button', { name: 'Резервные копии' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Яндекс.Диск' }));
+		await fireEvent.click(within(screen.getByRole('group', { name: 'Резервные копии' })).getByRole('button', { name: 'Настройки' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Сохранить сейчас' }));
+		expect(invoke).toHaveBeenCalledWith('library_backup_save_now', { yandex: true });
+		const automatic = screen.getByRole('checkbox', { name: 'Автоматический бекап' });
+		await waitFor(() => expect(automatic).toBeEnabled());
+		expect(automatic).not.toBeChecked();
+		await fireEvent.click(automatic);
+		expect(invoke).toHaveBeenCalledWith('library_backup_set_automatic', { enabled: true, yandex: true });
+	});
+	it('closes settings and Drive when a catalog recording is selected', async () => {
+		mockBackend({ items: [historyItem] });
+		render(Page);
+		const item = await screen.findByText('meeting.wav');
+		const settings = screen.getByRole('button', { name: 'Настройки' });
+		const drive = screen.getByRole('button', { name: 'Резервные копии' });
+		await fireEvent.click(settings);
+		expect(settings).toHaveAttribute('aria-pressed', 'true');
+		await fireEvent.click(item);
+		expect(settings).toHaveAttribute('aria-pressed', 'false');
+		await fireEvent.click(drive);
+		expect(drive).toHaveAttribute('aria-pressed', 'true');
+		await fireEvent.click(screen.getByTestId('recording-item'));
+		expect(drive).toHaveAttribute('aria-pressed', 'false');
+	});
 	it('loads comments independently when switching recordings', async () => {
 		const other = { ...historyItem, id: 'tx-2', source_filename: 'other.wav' };
 		mockBackend({ items: [historyItem, other] });
@@ -169,7 +262,7 @@ describe('GigaAM page', () => {
 		mockBackend(); render(Page); await waitFor(() => expect(onDragDropEvent).toHaveBeenCalled());
 		Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => null });
 		onDragDropEvent.mock.calls.at(-1)![0]({ payload: { type: 'drop', paths: ['C:\\audio\\sample.opus'], position: { x: 1, y: 1 } } });
-		await waitFor(() => expect(invoke).toHaveBeenCalledWith('enqueue_files', { paths: ['C:\\audio\\sample.opus'] }));
+		await waitFor(() => expect(invoke).toHaveBeenCalledWith('enqueue_files', { paths: ['C:\\audio\\sample.opus'], useV4: true }));
 	});
 	it('highlights a grouped transcript while its audio is playing', async () => {
 		mockBackend({ items: [historyItem] });
@@ -187,7 +280,7 @@ describe('GigaAM page', () => {
 		await fireEvent.click(await screen.findByText('meeting.wav'));
 		await fireEvent.click(screen.getByText('Распознать с диаризацией', { selector: 'button' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Продолжить' }));
-		expect(await screen.findByRole('button', { name: /Загрузить модель говорящих/ })).toBeTruthy();
+		expect(await screen.findByText('Разметка говорящих')).toBeVisible();
 		expect(invoke).not.toHaveBeenCalledWith('retry_transcription', expect.anything());
 	});
 	it('passes a chosen speaker count without retranscribing a completed recording', async () => {
@@ -324,8 +417,11 @@ describe('GigaAM page', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Суммаризация' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Обновить' }));
 		await waitFor(() => expect(screen.getByText('model-two')).toBeTruthy());
-		await fireEvent.click(screen.getByLabelText('Модель Ollama')); await fireEvent.click(screen.getByText('model-two'));
-		await fireEvent.click(screen.getByRole('button', { name: 'Сохранить' }));
+		await fireEvent.click(screen.getByLabelText('Модель Ollama'));
+		const picker = within(screen.getByLabelText('Модель Ollama').closest('details')!);
+		await fireEvent.input(picker.getByRole('searchbox'), { target: { value: 'two' } });
+		expect(picker.queryByRole('button', { name: 'model-one' })).not.toBeInTheDocument();
+		await fireEvent.click(picker.getByRole('button', { name: 'model-two' }));
 		expect(JSON.parse(localStorage.getItem('gigaam-summary-settings')!).ollama).toBe('model-two');
 		first.unmount(); render(Page);
 		await fireEvent.click(await screen.findByRole('button', { name: 'Настройки' }));
@@ -344,19 +440,19 @@ describe('GigaAM page', () => {
 		await waitFor(() => expect(invoke).toHaveBeenCalledWith('list_summary_models'));
 		expect(screen.getByLabelText('Модель Ollama').textContent).toContain('saved:latest');
 	});
-	it('restores API settings and cancels edits without storing a secret', async () => {
+	it('autosaves API settings without storing an uncommitted secret', async () => {
 		localStorage.setItem('gigaam-summary-settings', JSON.stringify({ source: 'api', endpoint: 'https://example.invalid/v1', model: 'saved-model', ollama: 'local-model', gguf: 'local.gguf' }));
 		mockBackend(); render(Page);
 		await fireEvent.click(await screen.findByRole('button', { name: 'Настройки' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Суммаризация' }));
 		const endpoint = screen.getByLabelText('API URL') as HTMLInputElement;
 		expect(endpoint.value).toBe('https://example.invalid/v1');
-		await fireEvent.input(endpoint, { target: { value: 'https://changed.invalid/v1' } });
+		await fireEvent.change(endpoint, { target: { value: 'https://changed.invalid/v1' } });
 		await fireEvent.input(screen.getByLabelText('API key'), { target: { value: 'example-secret-value' } });
-		await fireEvent.click(screen.getByRole('button', { name: 'Отмена' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Настройки' }));
 		expect(localStorage.getItem('gigaam-summary-settings')).not.toContain('example-secret-value');
 		await fireEvent.click(screen.getByRole('button', { name: 'Настройки' }));
-		expect((screen.getByLabelText('API URL') as HTMLInputElement).value).toBe('https://example.invalid/v1');
+		expect((screen.getByLabelText('API URL') as HTMLInputElement).value).toBe('https://changed.invalid/v1');
 		localStorage.removeItem('gigaam-summary-settings');
 	});
 	it('saves a selected GGUF path and restores it after remount', async () => {
@@ -367,23 +463,22 @@ describe('GigaAM page', () => {
 		await fireEvent.click(screen.getByLabelText('Источник суммаризации')); await fireEvent.click(screen.getByText('GGUF · local'));
 		await fireEvent.click(screen.getByRole('button', { name: 'Выбрать' }));
 		await waitFor(() => expect((screen.getByLabelText('Файл модели') as HTMLInputElement).value).toBe('C:\\models\\example.gguf'));
-		await fireEvent.click(screen.getByRole('button', { name: 'Сохранить' }));
 		first.unmount(); render(Page);
 		await fireEvent.click(await screen.findByRole('button', { name: 'Настройки' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Суммаризация' }));
 		expect((screen.getByLabelText('Файл модели') as HTMLInputElement).value).toBe('C:\\models\\example.gguf');
 	});
-	it('cancels GGUF selection without changing persisted model', async () => {
+	it('keeps the new GGUF model when settings are closed', async () => {
 		localStorage.setItem('gigaam-summary-settings', JSON.stringify({ source: 'gguf', endpoint: 'https://example.invalid/v1', model: '', ollama: 'local-model', gguf: 'C:\\models\\original.gguf' }));
 		mockBackend(); open.mockResolvedValueOnce('C:\\models\\replacement.gguf'); render(Page);
 		await fireEvent.click(await screen.findByRole('button', { name: 'Настройки' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Суммаризация' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Выбрать' }));
 		await waitFor(() => expect((screen.getByLabelText('Файл модели') as HTMLInputElement).value).toBe('C:\\models\\replacement.gguf'));
-		await fireEvent.click(screen.getByRole('button', { name: 'Отмена' }));
-		expect(JSON.parse(localStorage.getItem('gigaam-summary-settings')!).gguf).toBe('C:\\models\\original.gguf');
 		await fireEvent.click(screen.getByRole('button', { name: 'Настройки' }));
-		expect((screen.getByLabelText('Файл модели') as HTMLInputElement).value).toBe('C:\\models\\original.gguf');
+		expect(JSON.parse(localStorage.getItem('gigaam-summary-settings')!).gguf).toBe('C:\\models\\replacement.gguf');
+		await fireEvent.click(screen.getByRole('button', { name: 'Настройки' }));
+		expect((screen.getByLabelText('Файл модели') as HTMLInputElement).value).toBe('C:\\models\\replacement.gguf');
 	});
 	it('keeps the settings dialog open when credential storage fails', async () => {
 		localStorage.setItem('gigaam-summary-settings', JSON.stringify({ source: 'api', endpoint: 'https://example.invalid/v1', model: 'saved-model', ollama: 'local', gguf: '' }));
@@ -392,8 +487,7 @@ describe('GigaAM page', () => {
 		render(Page);
 		await fireEvent.click(await screen.findByRole('button', { name: 'Настройки' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Суммаризация' }));
-		await fireEvent.input(screen.getByLabelText('API key'), { target: { value: 'test-key' } });
-		await fireEvent.click(screen.getByRole('button', { name: 'Сохранить' }));
+		await fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'test-key' } });
 		await waitFor(() => expect(screen.getByText('Не удалось сохранить настройки')).toBeTruthy());
 		expect(screen.getByLabelText('API key')).toBeTruthy();
 		expect(localStorage.getItem('gigaam-summary-settings')).not.toContain('test-key');
@@ -406,12 +500,11 @@ describe('GigaAM page', () => {
 		await fireEvent.click(await screen.findByRole('button', { name: 'Настройки' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Суммаризация' }));
 		await fireEvent.click(screen.getByLabelText('Источник суммаризации')); await fireEvent.click(screen.getByText('OpenAI-compatible API'));
-		await fireEvent.input(screen.getByLabelText('API URL'), { target: { value: 'https://example.invalid/v1' } });
-		await fireEvent.input(screen.getByLabelText('API key'), { target: { value: 'test-secret' } });
+		await fireEvent.change(screen.getByLabelText('API URL'), { target: { value: 'https://example.invalid/v1' } });
+		await fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'test-secret' } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Проверить подключение и получить модели' }));
 		await waitFor(() => expect(screen.getByText('demo-model')).toBeTruthy());
 		await fireEvent.click(screen.getByLabelText('Модель API')); await fireEvent.click(screen.getByRole('button', { name: 'demo-model', hidden: true }));
-		await fireEvent.click(screen.getByRole('button', { name: 'Сохранить' }));
 		await waitFor(() => expect(invoke).toHaveBeenCalledWith('set_summary_api_key', { key: 'test-secret', endpoint: 'https://example.invalid/v1' }));
 		expect(localStorage.getItem('gigaam-summary-settings')).not.toContain('test-secret');
 		first.unmount(); render(Page);
@@ -453,7 +546,7 @@ describe('GigaAM page', () => {
 		await fireEvent.click(await screen.findByRole('button', { name: 'Настройки' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Суммаризация' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Проверить подключение и получить модели' }));
-		await fireEvent.click(screen.getByRole('button', { name: 'Отмена' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Настройки' }));
 		resolveModels(['late-model']);
 		await fireEvent.click(screen.getByRole('button', { name: 'Настройки' }));
 		expect(screen.queryByText('late-model')).toBeNull();
@@ -466,26 +559,27 @@ describe('GigaAM page', () => {
 			if (command === 'google_drive_connected') return true;
 			if (command === 'library_backup_status') return {
 				automatic: true, running: true, last_success_ms: null, error: null,
-				progress: { operation: 'backup', current: 'imports/tx-1.wav', total: 5, done: 2, files: { 'imports/tx-1.wav': [2, 4] } }
+				progress: { operation: 'upload', current: 'imports/tx-1.wav', total: 4194306, done: 2097152, files: { 'imports/tx-1.wav': [2097152, 4194305] } }
 			};
 			return backend(command, ...args);
 		});
 		render(Page);
 		const tree = await screen.findByRole('tree');
-		await fireEvent.click(screen.getByRole('button', { name: 'Google Drive' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Резервные копии' }));
 		const file = await screen.findByRole('progressbar', { name: 'meeting.wav · tx-1.wav' });
 		expect(tree).toContainElement(file);
-		expect(file).toHaveAttribute('value', '2');
-		expect(screen.getByRole('progressbar', { name: 'Общий прогресс' })).toHaveAttribute('max', '5');
+		expect(file).toHaveAttribute('value', '2097152');
+		expect(file.parentElement).toHaveTextContent('49% · 2 / 4 МиБ');
+		expect(screen.getByRole('progressbar', { name: 'Общий прогресс' }).parentElement).toHaveTextContent('49% · 2 / 4 МиБ');
 		expect(invoke).not.toHaveBeenCalledWith('google_drive_tree');
-		const driveTabs = within(screen.getByRole('group', { name: 'Google Drive' }));
+		const driveTabs = within(screen.getByRole('group', { name: 'Резервные копии' }));
 		await fireEvent.click(driveTabs.getByRole('button', { name: 'Настройки' }));
 		expect(screen.getByRole('button', { name: 'Сохранить сейчас' })).toBeVisible();
 		expect(screen.queryByRole('progressbar')).toBeNull();
 		await fireEvent.click(driveTabs.getByRole('button', { name: 'Прогресс' }));
 		expect(screen.queryByRole('button', { name: 'Сохранить сейчас' })).toBeNull();
 		expect(screen.getByRole('tree')).toBe(tree);
-		await fireEvent.click(screen.getByRole('button', { name: 'Google Drive' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Резервные копии' }));
 		expect(screen.getByRole('tree')).toBe(tree);
 	});
 
@@ -495,9 +589,9 @@ describe('GigaAM page', () => {
 
 		const download = await screen.findByRole('button', { name: 'Загрузить' });
 		expect(screen.getByText('Требуется модель распознавания')).toBeInTheDocument();
-		await waitFor(() => expect(screen.getByText('217 MB')).toBeInTheDocument());
+		await waitFor(() => expect(screen.getByText('GigaAM v4 · 217 MiB')).toBeInTheDocument());
 		await fireEvent.click(download);
-		expect(invoke).toHaveBeenCalledWith('download_model');
+		expect(invoke).toHaveBeenCalledWith('download_v4_model');
 	});
 
 	it('switches the visible UI language', async () => {
@@ -520,6 +614,11 @@ describe('GigaAM page', () => {
 			nodes: [expect.objectContaining({ kind: 'folder', name: 'Folder', parent_id: null })], previous: []
 		}));
 		expect(await screen.findByRole('button', { name: '📁 Folder' })).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Создать папку' }));
+		await fireEvent.input(screen.getByRole('textbox', { name: 'Название папки' }), { target: { value: 'New folder' } });
+		await fireEvent.click(screen.getByRole('button', { name: /^Создать$/ }));
+		await screen.findByRole('button', { name: '📁 New folder' });
+		expect(screen.getAllByRole('treeitem')[0]).toHaveTextContent('New folder');
 	});
 
 	it('browser shell loads history without invoking Desktop IPC', async () => {
@@ -594,18 +693,18 @@ describe('GigaAM page', () => {
 		await waitFor(() => expect(add).toBeEnabled());
 
 		await fireEvent.click(add);
-		await waitFor(() => expect(invoke).toHaveBeenCalledWith('enqueue_files', { paths: ['C:\\audio\\sample.wav'] }));
+		await waitFor(() => expect(invoke).toHaveBeenCalledWith('enqueue_files', { paths: ['C:\\audio\\sample.wav'], useV4: true }));
 		expect(open).toHaveBeenCalledWith(expect.objectContaining({ multiple: true, directory: false }));
 	});
 	it('accepts a native dropped media file even when the model is not installed', async () => {
 		const backend = invoke.getMockImplementation()!;
-		invoke.mockImplementation((command: string, ...args: unknown[]) => command === 'model_status' ? Promise.resolve({ installed: false, downloading: false, downloaded_bytes: 0, total_bytes: 0 }) : backend(command, ...args));
+		invoke.mockImplementation((command: string, ...args: unknown[]) => command === 'v4_model_status' ? Promise.resolve({ installed: false, downloading: false, downloaded_bytes: 0, total_bytes: 0 }) : backend(command, ...args));
 		render(Page);
 		await waitFor(() => expect(onDragDropEvent).toHaveBeenCalled());
 		const handler = onDragDropEvent.mock.calls.at(-1)![0];
 		Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => null });
 		handler({ payload: { type: 'drop', paths: ['C:\\audio\\sample.wav'], position: { x: 1, y: 1 } } });
-		await waitFor(() => expect(invoke).toHaveBeenCalledWith('enqueue_files', { paths: ['C:\\audio\\sample.wav'] }));
+		await waitFor(() => expect(invoke).toHaveBeenCalledWith('enqueue_files', { paths: ['C:\\audio\\sample.wav'], useV4: true }));
 	});
 
 	it('starts live recording with the chosen source and archive format', async () => {

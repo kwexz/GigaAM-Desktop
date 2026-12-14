@@ -46,7 +46,7 @@
 ## 5. Ogg/Opus и компактный default
 
 - [x] 5.1 Сравнить Rust encoder candidates по лицензии, bounded streaming и сборке Windows/macOS; закрепить выбор и зависимости с lockfile, проверка — native build/test Windows, macOS CI при безопасной доступности либо честный not-run.
-  - Evidence: docs/OGG_ENCODER_DECISION.md, Cargo.lock, locked native tests; macOS явно not-run, сборка альтернатив не заявлена.
+  - Evidence: docs/OGG_MEASUREMENTS.md, Cargo.lock, locked native tests; macOS явно not-run, сборка альтернатив не заявлена.
 - [x] 5.2 Добавить Ogg/Opus в ArchiveFormat, streaming finalization/export и UI, не меняя PCM-ASR тракт; проверка — native unit/integration на реальный Ogg header, decode, duration, track offsets, cancel/crash recovery и сохранение spool при ошибке.
   - Реализован native bounded encoder opus-pure, ArchiveFormat::Ogg, export mapping и предварительный UI. Unit подтверждает OggS/OpusHead и packet decode. Осталось: exact duration, independent decoder, cancel/crash и offset integration; выбор формата в UI требует финализации.
   - Завершено: EOS granule exact duration, независимый ffmpeg decode, 500ms dual-track offset manifest, cancel/raw retention и retry после interrupted partial. Ogg option в основном select и component start_live test проходят. Commits f2badc0/d0b694d/75ca089; docs/OGG_MEASUREMENTS.md. Это проверка staged-retry, не физическое отключение питания.
@@ -56,7 +56,7 @@
   - Дополнительно: release process CPU/RSS измерены scripts/measure-codec-resources.ps1, acknowledgement seam проходит release test; GUI IPC latency остаётся not-run. Выбран48k default как lossy compromise, а не нулевая ASR-регрессия (docs/OGG_MEASUREMENTS.md, commit2c87262). Пункт остаётся open до финальной полной матрицы/ресурсного scope review.
   - Измерены размеры/время debug WAV/FLAC/MP3/Ogg на одинаковом speech input (APPLY_AUDIT.md). Осталось: качество/ASR, exact duration, release CPU/RSS/Stop. FLAC default пока сохранён; одна экономия размера не закрывает acceptance.
 - [x] 5.5 Сохранять явный выбор формата и применять новый default только при отсутствии предпочтения; проверка — preference migration tests, старые архивы не меняются, docs объясняют lossy/lossless и fallback.
-  - Evidence: recording-format.test.ts defaults/invalid/disabled-storage tests, component saved-FLAC test, docs/OGG_ENCODER_DECISION.md и OGG_MEASUREMENTS.md. 51 frontend tests/check pass; setting read/write не перекодирует существующие архивы.
+  - Evidence: recording-format.test.ts defaults/invalid/disabled-storage tests, component saved-FLAC test, docs/OGG_MEASUREMENTS.md. 51 frontend tests/check pass; setting read/write не перекодирует существующие архивы.
 
 ## 6. Итоговая интеграционная приёмка
 

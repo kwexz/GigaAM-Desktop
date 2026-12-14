@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{Read, Write},
+    io::{Read, Write, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -43,6 +43,51 @@ const ARTIFACTS: &[Artifact<'static>] = &[
     },
 ];
 
+const V4_ARTIFACTS: &[Artifact<'static>] = &[
+    Artifact {
+        name: "gigaam_ctc_q.onnx",
+        url: "https://huggingface.co/guest363/gigaam-v4-e2e-ctc-int8-onnx/resolve/cba7ac76a55dc9aaa3a6982e16d71552d266e8cc/gigaam_ctc_q.onnx",
+        bytes: 241_822_980,
+        sha256: "0123bcccbe25b4e6775b9350d87e8fb77812fd07ea80cbbaee0f4dbe243d3750",
+    },
+    Artifact {
+        name: "gigaam_ctc_vocab.txt",
+        url: "https://huggingface.co/guest363/gigaam-v4-e2e-ctc-int8-onnx/resolve/cba7ac76a55dc9aaa3a6982e16d71552d266e8cc/gigaam_ctc_vocab.txt",
+        bytes: 841,
+        sha256: "4d2eff5a043cc91a9b42a58640acffd9081465067c300250dd261828b0cb6e86",
+    },
+    Artifact {
+        name: ARTIFACTS[2].name,
+        url: ARTIFACTS[2].url,
+        bytes: ARTIFACTS[2].bytes,
+        sha256: ARTIFACTS[2].sha256,
+    },
+];
+
+#[derive(Clone, Copy)]
+pub enum CtcModel {
+    V3,
+    V4,
+}
+
+impl CtcModel {
+    fn artifacts(self) -> &'static [Artifact<'static>] {
+        match self {
+            Self::V3 => ARTIFACTS,
+            Self::V4 => V4_ARTIFACTS,
+        }
+    }
+
+    pub fn files(self) -> (&'static str, &'static str) {
+        let artifacts = self.artifacts();
+        (artifacts[0].name, artifacts[1].name)
+    }
+
+    pub fn verified(self, directory: &Path) -> bool {
+        directory.join(READY_MARKER).is_file() && artifacts_valid_for(directory, self.artifacts())
+    }
+}
+
 #[derive(Clone, Serialize)]
 pub struct ModelStatus {
     pub installed: bool,
@@ -53,6 +98,7 @@ pub struct ModelStatus {
 }
 
 pub struct ModelManager {
+    model: CtcModel,
     directory: PathBuf,
     status: Arc<Mutex<ModelStatus>>,
     cancel: Arc<AtomicBool>,
@@ -60,14 +106,19 @@ pub struct ModelManager {
 
 impl ModelManager {
     pub fn new(directory: PathBuf) -> Self {
-        let installed = generation_valid(&directory);
+        Self::for_model(directory, CtcModel::V3)
+    }
+
+    pub fn for_model(directory: PathBuf, model: CtcModel) -> Self {
+        let installed = model.verified(&directory);
         Self {
+            model,
             directory,
             status: Arc::new(Mutex::new(ModelStatus {
                 installed,
                 downloading: false,
                 downloaded_bytes: 0,
-                total_bytes: ARTIFACTS.iter().map(|artifact| artifact.bytes).sum(),
+                total_bytes: model.artifacts().iter().map(|artifact| artifact.bytes).sum(),
                 error: None,
             })),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -95,14 +146,15 @@ impl ModelManager {
         let directory = self.directory.clone();
         let status = self.status.clone();
         let cancel = self.cancel.clone();
+        let model = self.model;
         std::thread::spawn(move || {
-            let result = download_all(&directory, &status, &cancel);
+            let result = download_artifacts(&directory, &status, &cancel, model.artifacts());
             if result.is_err() {
                 let _ = fs::remove_dir_all(directory.with_extension("staging"));
             }
             let mut state = status.lock().unwrap();
             state.downloading = false;
-            state.installed = result.is_ok() && generation_valid(&directory);
+            state.installed = model.verified(&directory);
             state.error = result.err().map(|error| error.to_string());
             if let Some(completion) = completion {
                 let _ = completion.send(state.installed);
@@ -114,14 +166,6 @@ impl ModelManager {
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
-}
-
-fn download_all(
-    directory: &Path,
-    status: &Arc<Mutex<ModelStatus>>,
-    cancel: &AtomicBool,
-) -> Result<()> {
-    download_artifacts(directory, status, cancel, ARTIFACTS)
 }
 
 fn download_artifacts(
@@ -208,7 +252,63 @@ fn download_artifacts(
 }
 
 pub fn generation_valid(directory: &Path) -> bool {
-    directory.join(READY_MARKER).is_file() && artifacts_valid(directory)
+    CtcModel::V3.verified(directory)
+}
+
+const STREAM_BUNDLE: Artifact<'static> = Artifact {
+    name: "stream.tar",
+    url: "https://huggingface.co/Tdhdcd/gigaam-v4-rnnt-stream-int8-onnx/resolve/8bfa195d60dac36259ad86d1a5ac0e2d9e1a0bad/gigaam-v4-rnnt-stream-int8.tar",
+    bytes: 250_695_680,
+    sha256: "819f8f3bf414c6316543119b3658c8d30d5eac038205f961d08c19518ade13a5",
+};
+
+// Byte ranges of the five regular files in the exact SHA-pinned ustar bundle.
+const STREAM_FILES: &[(&str, u64, u64, &str)] = &[
+    ("frontend.onnx", 512, 3_228_802, "5fd2b06f0a83b1206d88b2a32c5785bcdf261005cc176aa65b74c4d94ca3ac84"),
+    ("step.onnx", 3_230_208, 240_140_760, "edbf6dea84cdf5fc769026db8ea2ed9cdb095c30b06d9543576d8e7b28596d30"),
+    ("decoder.onnx", 243_371_520, 4_599_970, "087ea392f825547ecc707e37f091d31ab211ec3ca2ee23dd86298d07621d4545"),
+    ("joint.onnx", 247_972_352, 2_712_938, "4964b0a350f35c78da1d100705b83fe05dfdf95e8535b970192985385f366ed7"),
+    ("pieces.txt", 250_685_952, 5961, "73b3f2e0d0eca5d15cf153d5611108ac8f3552926c2c58df16679ec6829a2c3d"),
+];
+
+pub fn stream_verified(dir: &Path) -> bool {
+    dir.join(READY_MARKER).is_file() && STREAM_FILES.iter().all(|&(name, _, bytes, sha256)| {
+        verify(&dir.join(name), &Artifact { name, url: "", bytes, sha256 }).is_ok()
+    })
+}
+
+pub fn install_stream(dir: &Path) -> Result<()> {
+    if stream_verified(dir) { return Ok(()); }
+    let staging = dir.with_extension("extracting");
+    let bundle = dir.with_extension("bundle");
+    let status = Arc::new(Mutex::new(ModelStatus { installed: false, downloading: true, downloaded_bytes: 0, total_bytes: STREAM_BUNDLE.bytes, error: None }));
+    let result = (|| {
+        download_artifacts(&bundle, &status, &AtomicBool::new(false), &[STREAM_BUNDLE])?;
+        let mut archive = fs::File::open(bundle.join("stream.tar"))?;
+        fs::create_dir_all(&staging)?;
+        for &(name, offset, bytes, _) in STREAM_FILES {
+            archive.seek(SeekFrom::Start(offset))?;
+            let mut output = fs::File::create(staging.join(name))?;
+            if std::io::copy(&mut (&mut archive).take(bytes), &mut output)? != bytes {
+                bail!("Incomplete streaming bundle");
+            }
+            output.sync_all()?;
+        }
+        fs::write(staging.join(READY_MARKER), b"verified\n")?;
+        if !stream_verified(&staging) { bail!("Streaming model failed verification"); }
+        let previous = dir.with_extension("old");
+        if dir.exists() { fs::rename(dir, &previous)?; }
+        if let Err(error) = fs::rename(&staging, dir) {
+            if previous.exists() { let _ = fs::rename(&previous, dir); }
+            return Err(error.into());
+        }
+        let _ = fs::remove_dir_all(previous);
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(staging);
+    let _ = fs::remove_dir_all(bundle.with_extension("staging"));
+    let _ = fs::remove_dir_all(bundle);
+    result
 }
 
 fn artifacts_valid(directory: &Path) -> bool {

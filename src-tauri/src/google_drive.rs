@@ -168,7 +168,8 @@ fn is_library_backup_key(key: &str) -> bool {
 }
 
 fn write_mirror_file(client: &reqwest::blocking::Client, token: &str, base: &str, parent: &str,
-    key: &str, name: &str, source: &std::path::Path, workspace: Option<&std::path::Path>) -> Result<String, String> {
+    key: &str, name: &str, source: &std::path::Path, workspace: Option<&std::path::Path>,
+    progress: std::sync::Arc<dyn Fn(&str, u64, u64) + Send + Sync>) -> Result<String, String> {
     let escaped = name.replace('\\', "\\\\").replace('\'', "\\'");
     let mut endpoint = url::Url::parse(&format!("{base}/drive/v3/files")).map_err(|_| "Invalid Drive endpoint")?;
     endpoint.query_pairs_mut().extend_pairs([
@@ -192,9 +193,9 @@ fn write_mirror_file(client: &reqwest::blocking::Client, token: &str, base: &str
         let target = id.as_deref().unwrap_or_default();
         let identity = format!("{parent}\n{name}\n{key}\n{size}\n{target}");
         let session = workspace.join(format!("upload-{:x}.session", Sha256::digest(identity.as_bytes())));
-        return resume_large_upload(client, token, parent, key, name, source, base, id.as_deref(), size, &session);
+        return resume_large_upload(client, token, parent, key, name, source, base, id.as_deref(), size, &session, &|bytes| progress("uploading", bytes, size));
     }
-    upload_snapshot_content(client, token, parent, key, name, source, base, std::sync::Arc::new(|_, _, _| {}), id.as_deref())
+    upload_snapshot_content(client, token, parent, key, name, source, base, progress, id.as_deref())
 }
 
 fn backup_file_key(path: &str, sha256: &str) -> String {
@@ -213,19 +214,21 @@ fn backup_preserves_local_names_and_distinguishes_full_paths() {
     assert_eq!(backup_drive_filename("imports/session-a.ogg"), "session-a.ogg");
 }
 
-pub(crate) fn upload_whole_library(manifest: &crate::backup_files::Manifest, workspace: &std::path::Path, sources: &[std::path::PathBuf], progress: &mut impl FnMut(&str, u64, u64)) -> Result<(), String> {
+pub(crate) fn upload_whole_library(manifest: &crate::backup_files::Manifest, workspace: &std::path::Path, sources: &[std::path::PathBuf], progress: impl Fn(&str, u64, u64) + Send + Sync + 'static) -> Result<(), String> {
     manifest.validate().map_err(|error| error.to_string())?;
     if sources.len() != manifest.files.len() { return Err("Invalid backup source list".into()); }
     let folder = ensure_library_backup_folder()?;
     let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(1800))
         .redirect(reqwest::redirect::Policy::none()).build().map_err(|_| "HTTP setup failed")?;
     let base = "https://www.googleapis.com";
-    manifest.start_progress(progress);
+    let progress = std::sync::Arc::new(progress);
+    let overall = manifest.start_upload_progress(progress.as_ref()).map_err(|error| error.to_string())?;
     let mut folders = std::collections::HashMap::new();
     let mut token = access_token(&client)?;
     let mut refreshed = std::time::Instant::now();
     for (file, source) in manifest.files.iter().zip(sources) {
-        progress(&file.path, 0, 1);
+        let total = file.size + 1;
+        progress(&file.path, 0, total);
         if refreshed.elapsed() >= Duration::from_secs(1800) {
             token = access_token(&client)?;
             refreshed = std::time::Instant::now();
@@ -236,7 +239,14 @@ pub(crate) fn upload_whole_library(manifest: &crate::backup_files::Manifest, wor
         if lookup_whole_file(&client, &token, base, &parent, &key, &file.sha256, file.size)?.is_none() {
             if !file.matches(source).map_err(|error| error.to_string())? { return Err("Local backup file checksum mismatch".into()); }
             let name = backup_drive_filename(&file.path);
-            let id = write_mirror_file(&client, &token, base, &parent, &key, &name, source, Some(workspace))?;
+            let report = progress.clone();
+            let path = file.path.clone();
+            let size = file.size;
+            let id = write_mirror_file(&client, &token, base, &parent, &key, &name, source, Some(workspace),
+                std::sync::Arc::new(move |phase, done, _| {
+                    if phase == "uploading" { report(&path, done.min(size), total); }
+                }))?;
+            progress(&file.path, file.size, total);
             let response = client.get(format!("{base}/drive/v3/files/{id}?fields=size,sha256Checksum"))
                 .bearer_auth(&token).send().map_err(|_| "Backup checksum unavailable")?;
             if !response.status().is_success() { return Err(drive_error(response.status(), "Backup checksum unavailable")); }
@@ -246,7 +256,7 @@ pub(crate) fn upload_whole_library(manifest: &crate::backup_files::Manifest, wor
                 return Err("Uploaded file differs from the saved backup plan".into());
             }
         }
-        progress(&file.path, 1, 1);
+        progress(&file.path, total, total);
     }
     progress("library.json", 0, 1);
     let token = access_token(&client)?;
@@ -255,10 +265,11 @@ pub(crate) fn upload_whole_library(manifest: &crate::backup_files::Manifest, wor
     let key = format!("manifest-{hash}");
     let id = match lookup_whole_file(&client, &token, base, &folder, &key, &hash, size)? {
         Some(id) => id,
-        None => write_mirror_file(&client, &token, base, &folder, &key, "library.json", &path, None)?,
+        None => write_mirror_file(&client, &token, base, &folder, &key, "library.json", &path, None, std::sync::Arc::new(|_, _, _| {}))?,
     };
     set_current_library_manifest(&client, &token, base, &folder, &id)?;
     progress("library.json", 1, 1);
+    progress("", overall, overall);
     Ok(())
 }
 
@@ -553,7 +564,7 @@ const DRIVE_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
 fn resume_large_upload(
     client: &reqwest::blocking::Client, token: &str, folder: &str, key: &str, name: &str,
     source: &std::path::Path, base: &str, replace_id: Option<&str>, size: u64,
-    checkpoint: &std::path::Path,
+    checkpoint: &std::path::Path, progress: &impl Fn(u64),
 ) -> Result<String, String> {
     use std::io::{Seek, SeekFrom};
 
@@ -573,7 +584,11 @@ fn resume_large_upload(
                     offset = confirmed_upload_offset(&response, size)?;
                     Some(location)
                 }
-                200 | 201 => return completed_upload_id(response, replace_id),
+                200 | 201 => {
+                    let id = completed_upload_id(response, replace_id)?;
+                    progress(size);
+                    return Ok(id);
+                }
                 _ => return Err(drive_error(response.status(), "Drive upload status failed")),
             }
         }
@@ -591,6 +606,7 @@ fn resume_large_upload(
         session = Some(location);
     }
     let location = session.unwrap();
+    progress(offset);
     let mut file = std::fs::File::open(source).map_err(|_| "Backup source unavailable")?;
     loop {
         let length = DRIVE_CHUNK_SIZE.min(size - offset);
@@ -604,11 +620,16 @@ fn resume_large_upload(
             .body(reqwest::blocking::Body::sized(chunk, length))
             .send().map_err(|_| "Drive upload interrupted; upload session retained")?;
         match response.status().as_u16() {
-            200 | 201 if end + 1 == size => return completed_upload_id(response, replace_id),
+            200 | 201 if end + 1 == size => {
+                let id = completed_upload_id(response, replace_id)?;
+                progress(size);
+                return Ok(id);
+            }
             308 => {
                 let next = confirmed_upload_offset(&response, size)?;
                 if next <= offset || next > end + 1 { return Err("Invalid Drive upload progress".into()); }
                 offset = next;
+                progress(offset);
             }
             _ => return Err(drive_error(response.status(), "Drive chunk upload failed")),
         }
@@ -978,7 +999,9 @@ pub fn disconnect() -> Result<(),String> {
         std::fs::write(&checkpoint, format!("{base}/session")).unwrap();
         let client = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none()).build().unwrap();
-        let result = super::resume_large_upload(&client, "token", "root", "key", "audio.ogg", &source, &base, Some("file"), size, &checkpoint);
+        let offsets = std::cell::RefCell::new(Vec::new());
+        let result = super::resume_large_upload(&client, "token", "root", "key", "audio.ogg", &source, &base, Some("file"), size, &checkpoint, &|offset| offsets.borrow_mut().push(offset));
+        assert_eq!(offsets.into_inner(), [offset, size]);
         std::fs::remove_file(source).unwrap();
         std::fs::remove_file(checkpoint).unwrap();
         assert_eq!(result.unwrap(), "file");
@@ -1021,7 +1044,7 @@ pub fn disconnect() -> Result<(),String> {
         let client = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(5)).build().unwrap();
         let path = std::env::temp_dir().join(format!("mirror-test-{}", crate::new_id()));
         std::fs::write(&path, b"payload").unwrap();
-        assert_eq!(super::write_mirror_file(&client, "token", &base, "root", "file-new", "gigaam.sqlite3", &path, None).unwrap(), "current");
+        assert_eq!(super::write_mirror_file(&client, "token", &base, "root", "file-new", "gigaam.sqlite3", &path, None, std::sync::Arc::new(|_, _, _| {})).unwrap(), "current");
         std::fs::remove_file(path).unwrap();
         server.join().unwrap();
     }

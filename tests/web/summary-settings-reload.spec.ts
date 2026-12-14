@@ -1,5 +1,21 @@
 import { expect, test } from '@playwright/test';
 
+test('settings replace the details pane and persist edits without a save button', async ({ page }) => {
+	await page.goto('/');
+	const settings = page.getByRole('button', { name: 'Настройки' });
+	await settings.click();
+	await expect(settings).toHaveAttribute('aria-pressed', 'true');
+	const pane = page.getByRole('main', { name: 'Настройки' });
+	const phrases = pane.getByRole('checkbox', { name: 'Объединять фрагменты фраз' });
+	await phrases.uncheck();
+	await settings.click();
+	await expect(pane).toHaveCount(0);
+	await expect(settings).toHaveAttribute('aria-pressed', 'false');
+	await page.reload();
+	await settings.click();
+	await expect(phrases).not.toBeChecked();
+});
+
 test('saved summary settings survive an actual page reload', async ({ page }) => {
 	await page.goto('/');
 	await page.evaluate(() => localStorage.setItem('gigaam-summary-settings', JSON.stringify({

@@ -11,6 +11,7 @@ pub mod finalization;
 pub mod live;
 pub mod model_manager;
 pub mod pipeline;
+mod stream_asr;
 pub mod queue;
 pub mod server;
 pub mod storage;
@@ -35,6 +36,7 @@ use domain::{
 };
 use export::ExportFormat;
 use live::{ArchiveFormat, LiveCapture, LiveSource, LiveStatus, clamp_gain};
+mod yandex_disk;
 use model_manager::{ModelManager, ModelStatus};
 use pipeline::{LiveScanner, NativeFileProcessor};
 use queue::process_next;
@@ -184,12 +186,44 @@ async fn google_drive_disconnect() -> Result<(),String> {
 #[tauri::command]
 fn google_drive_connected() -> bool { google_drive::connected() }
 
+#[tauri::command]
+async fn yandex_disk_connection(app: tauri::AppHandle, state: tauri::State<'_, LibraryBackupState>, enabled: bool) -> Result<(), String> {
+    let root = app.path().app_data_dir().map_err(|error| error.to_string())?;
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _operation = LibraryBackupOperation::begin(&state)?;
+        // Consent to automatic uploads does not carry over to another account.
+        std::fs::write(root.join("yandex-backup-automatic"), "0").map_err(|error| error.to_string())?;
+        {
+            let mut status = state.lock().map_err(|_| "Backup status unavailable")?;
+            status.yandex_automatic = false;
+            status.yandex_connection_generation = status.yandex_connection_generation.wrapping_add(1);
+            status.yandex_last_success_ms = None;
+            status.prepared_restore = None;
+        }
+        if enabled {
+            yandex_disk::connect(|url| {
+                use tauri_plugin_opener::OpenerExt;
+                app.opener().open_url(url, None::<String>).map_err(|_| anyhow::anyhow!("Не удалось открыть браузер"))
+            })
+        } else { yandex_disk::disconnect() }.map_err(|error| error.to_string())
+    }).await.map_err(|_| "Ошибка подключения Яндекс.Диска")?
+}
+
+#[tauri::command]
+fn yandex_disk_connected() -> bool { yandex_disk::connected() }
+
 #[derive(Default, Clone, serde::Serialize)]
 struct LibraryBackupStatus {
+    yandex: bool,
     pending_backup: bool,
     progress: LibraryProgress,
     prepared_restore: Option<String>,
     automatic: bool,
+    yandex_automatic: bool,
+    #[serde(skip)]
+    yandex_connection_generation: u64,
+    yandex_last_success_ms: Option<i64>,
     running: bool,
     last_success_ms: Option<i64>,
     error: Option<String>,
@@ -209,6 +243,9 @@ fn library_progress(state: &LibraryBackupState, path: &str, done: u64, total: u6
         let progress = &mut status.progress;
         if path.is_empty() {
             progress.total = total;
+            if done == total {
+                progress.done = total;
+            }
         } else {
             // Initial inventory entries don't mark a file as active.
             if done != backup_blocks::INVENTORY_ONLY {
@@ -216,7 +253,7 @@ fn library_progress(state: &LibraryBackupState, path: &str, done: u64, total: u6
             }
             let done = if done == backup_blocks::INVENTORY_ONLY { 0 } else { done };
             let previous = progress.files.insert(path.into(), (done, total));
-            progress.done += done.saturating_sub(previous.map_or(0, |entry| entry.0));
+            progress.done = progress.done.saturating_sub(previous.map_or(0, |entry| entry.0)).saturating_add(done);
         }
     }
 }
@@ -231,29 +268,71 @@ fn library_backup_status(app: tauri::AppHandle, state: tauri::State<'_, LibraryB
 }
 
 #[tauri::command]
-async fn library_backup_save_now(app: tauri::AppHandle, state: tauri::State<'_, LibraryBackupState>) -> Result<(), String> {
+async fn library_backup_save_now(app: tauri::AppHandle, state: tauri::State<'_, LibraryBackupState>, yandex: Option<bool>) -> Result<(), String> {
     let root = app.path().app_data_dir().map_err(|error| error.to_string())?;
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || run_library_backup(&root, &state, false))
-        .await.map_err(|_| "Library backup task failed")?
+    tauri::async_runtime::spawn_blocking(move || {
+        if yandex == Some(true) { run_yandex_backup(&root, &state, false) }
+        else { run_library_backup(&root, &state, false) }
+    }).await.map_err(|_| "Library backup task failed")?
+}
+
+fn run_yandex_backup(root: &std::path::Path, state: &LibraryBackupState, automatic: bool) -> Result<(), String> {
+        let _operation = LibraryBackupOperation::begin(state)?;
+        {
+            let mut status = state.lock().map_err(|_| "Backup status unavailable")?;
+            if automatic && !status.yandex_automatic { return Err("Автобэкап Яндекс.Диска выключен".into()); }
+            status.yandex = true;
+            status.progress.operation = "upload";
+        }
+        let workspace = root.join("library-backup/yandex-capture");
+        let result = (|| -> anyhow::Result<()> {
+            std::fs::create_dir_all(&workspace)?;
+            let store = Store::open_read_only(&root.join("gigaam.sqlite3"))?;
+            anyhow::ensure!(!store.has_active()?, "Дождитесь завершения записи и распознавания");
+            let capture = workspace.join(new_id());
+            std::fs::create_dir(&capture)?;
+            let result = (|| {
+                let inventory = store.backup_inventory(root, &capture)?;
+                let manifest = backup_files::Manifest::from_sources(&inventory)?;
+                let sources: Vec<_> = inventory.into_iter().map(|(_, path)| path).collect();
+                let progress_state = state.clone();
+                yandex_disk::upload(&manifest, &sources, move |path, done, total| library_progress(&progress_state, path, done, total))
+            })();
+            let _ = std::fs::remove_dir_all(capture);
+            result
+        })().map_err(|error| error.to_string());
+        let mut status = state.lock().map_err(|_| "Backup status unavailable")?;
+        match &result {
+            Ok(()) => status.yandex_last_success_ms = Some(now_ms()),
+            Err(error) => status.error = Some(error.clone()),
+        }
+        result
 }
 
 #[tauri::command]
-async fn library_backup_prepare_restore(app: tauri::AppHandle, state: tauri::State<'_, LibraryBackupState>) -> Result<String, String> {
+async fn library_backup_prepare_restore(app: tauri::AppHandle, state: tauri::State<'_, LibraryBackupState>, yandex: Option<bool>) -> Result<String, String> {
     let root = app.path().app_data_dir().map_err(|error| error.to_string())?;
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _operation = LibraryBackupOperation::begin(&state)?;
-        state.lock().map_err(|_| "Backup status unavailable")?.progress.operation = "restore";
+        {
+            let mut status = state.lock().map_err(|_| "Backup status unavailable")?;
+            status.yandex = yandex == Some(true);
+            status.progress.operation = "restore";
+        }
         let cache = root.join("library-backup");
         let parent = cache.join("restores");
         std::fs::create_dir_all(&parent).map_err(|error| error.to_string())?;
         let id = new_id();
         let staging = parent.join(&id);
-        if let Err(error) = google_drive::restore_current_library(
+        let mut progress = |path: &str, done, total| library_progress(&state, path, done, total);
+        let result = if yandex == Some(true) { yandex_disk::restore(&staging, &root, &mut progress) } else { google_drive::restore_current_library(
             &cache.join("blocks"), &staging, Some(&root),
-            &mut |path, done, total| library_progress(&state, path, done, total),
-        ) {
+            &mut progress,
+        ).map(|_| ()).map_err(|error| anyhow::anyhow!(error)) };
+        if let Err(error) = result {
+            let _ = std::fs::remove_dir_all(&staging);
             let error = error.to_string();
             state.lock().map_err(|_| "Backup status unavailable")?.error = Some(error.clone());
             return Err(error);
@@ -372,6 +451,7 @@ impl<'a> LibraryBackupOperation<'a> {
         let mut status = state.lock().map_err(|_| "Backup status unavailable")?;
         if status.running { return Err("A library backup or restore is already running".into()); }
         status.running = true;
+        status.yandex = false;
         status.error = None;
         status.progress = LibraryProgress::default();
         Ok(Self(state))
@@ -388,12 +468,16 @@ impl Drop for LibraryBackupOperation<'_> {
 }
 
 #[tauri::command]
-fn library_backup_set_automatic(app: tauri::AppHandle, state: tauri::State<'_, LibraryBackupState>, enabled: bool) -> Result<(), String> {
+fn library_backup_set_automatic(app: tauri::AppHandle, state: tauri::State<'_, LibraryBackupState>, enabled: bool, yandex: Option<bool>) -> Result<(), String> {
     let root = app.path().app_data_dir().map_err(|error| error.to_string())?;
     let mut status = state.lock().map_err(|_| "Backup status unavailable")?;
-    let path = root.join("library-backup-automatic");
+    if yandex == Some(true) && enabled && (status.running || !yandex_disk::connected()) {
+        return Err("Подключите Яндекс.Диск и дождитесь завершения текущей операции".into());
+    }
+    let path = root.join(if yandex == Some(true) { "yandex-backup-automatic" } else { "library-backup-automatic" });
     std::fs::write(path, if enabled { "1" } else { "0" }).map_err(|error| error.to_string())?;
-    status.automatic = enabled;
+    if yandex == Some(true) { status.yandex_automatic = enabled; }
+    else { status.automatic = enabled; }
     Ok(())
 }
 
@@ -402,16 +486,36 @@ fn start_library_backup_worker(root: std::path::PathBuf, state: LibraryBackupSta
         let Ok(store) = Store::open_read_only(&root.join("gigaam.sqlite3")) else { return };
         let mut observed = None;
         let mut saved = None;
+        let mut yandex_observed = None;
+        let mut yandex_saved = None;
+        let mut yandex_generation = 0;
         loop {
             std::thread::sleep(std::time::Duration::from_secs(30));
             let pending = pending_library_manifest(&root).is_file();
-            let automatic = state.lock().is_ok_and(|status| status.automatic);
+            let (automatic, yandex_automatic, generation) = state.lock()
+                .map(|status| (status.automatic, status.yandex_automatic, status.yandex_connection_generation))
+                .unwrap_or_default();
+            if generation != yandex_generation {
+                yandex_observed = None;
+                yandex_saved = None;
+                yandex_generation = generation;
+            }
+            let Ok(version) = store.data_version() else { continue };
+            if yandex_automatic && yandex_disk::connected() {
+                if library_backup_due(yandex_observed, yandex_saved, version)
+                    && run_yandex_backup(&root, &state, true).is_ok() {
+                    yandex_saved = Some(version);
+                }
+                yandex_observed = Some(version);
+            } else {
+                yandex_observed = None;
+                yandex_saved = None;
+            }
             if !automatic && !pending {
                 observed = None;
                 saved = None;
                 continue;
             }
-            let Ok(version) = store.data_version() else { continue };
             if (pending || library_backup_due(observed, saved, version))
                 && google_drive::connected() && run_library_backup(&root, &state, pending).is_ok() {
                 if !pending { saved = Some(version); }
@@ -450,9 +554,10 @@ fn library_backup_operation_excludes_parallel_restore_and_releases_on_drop() {
 fn run_library_backup(root: &std::path::Path, state: &LibraryBackupState, resume_only: bool) -> Result<(), String> {
     let _operation = LibraryBackupOperation::begin(state)?;
     if resume_only && !pending_library_manifest(root).is_file() { return Ok(()); }
-    state.lock().map_err(|_| "Backup status unavailable")?.progress.operation = "backup";
+    state.lock().map_err(|_| "Backup status unavailable")?.progress.operation = "upload";
     let result = save_library_backup(root, |manifest, workspace, sources| {
-        google_drive::upload_whole_library(manifest, workspace, sources, &mut |path, done, total| library_progress(state, path, done, total))
+        let progress_state = state.clone();
+        google_drive::upload_whole_library(manifest, workspace, sources, move |path, done, total| library_progress(&progress_state, path, done, total))
     }).and_then(|()| {
         let verified_at = now_ms();
         let directory = root.join("library-backup");
@@ -705,8 +810,11 @@ fn lock_store<'a>(
 #[tauri::command]
 fn enqueue_files(
     paths: Vec<String>,
+    use_v4: Option<bool>,
+    v4: tauri::State<'_, V4Models>,
     state: tauri::State<'_, Arc<Mutex<Store>>>,
 ) -> Result<Vec<Transcription>, String> {
+    let version = selected_ctc(use_v4, &v4)?.1;
     let mut queued = Vec::with_capacity(paths.len());
     for path in paths {
         let path = PathBuf::from(path);
@@ -736,7 +844,7 @@ fn enqueue_files(
             completed_ms: None,
             status: TranscriptionStatus::Queued,
             duration_seconds: None,
-            model_version: "v3_e2e_ctc.int8".into(),
+            model_version: version.into(),
             error: None,
             audio_path: Some(path.to_string_lossy().into_owned()),
             completed_chunks: 0,
@@ -812,58 +920,95 @@ fn start_transcription(
 fn start_worker(store: Arc<Mutex<Store>>, model_dir: PathBuf) -> WorkerHandle {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut processor = None;
+        let mut processor = DesktopFileProcessor {
+            model_dir,
+            loaded: None,
+            phrases: true,
+        };
         while receiver.recv().is_ok() {
-            if processor.is_none() {
-                processor = NativeFileProcessor::load(&model_dir).ok();
-            }
-            if processor.is_some() {
-                loop {
-                    let outcome = {
-                        let current = processor.as_mut().unwrap();
-                        catch_unwind(AssertUnwindSafe(|| process_next(&store, current, now_ms())))
-                    };
-                    match outcome {
-                        Ok(Ok(true)) => {}
-                        Ok(Ok(false)) | Ok(Err(_)) => break,
-                        Err(_) => {
-                            let mut store = store.lock().unwrap();
-                            let _ = store.recover_interrupted(now_ms());
-                            drop(store);
-                            processor = None;
-                            if let Ok(reloaded) = NativeFileProcessor::load(&model_dir) {
-                                processor = Some(reloaded);
-                            }
-                            if processor.is_some() {
-                                continue;
-                            }
-                            break;
-                        }
-                    }
-                }
-            } else {
-                let error = format!("Models are not installed in {}", model_dir.display());
-                loop {
-                    let job = store.lock().unwrap().claim_next(now_ms()).ok().flatten();
-                    let Some(job) = job else { break };
-                    let mut store = store.lock().unwrap();
-                    let _ = store.transition(
-                        &job.id,
-                        TranscriptionStatus::Transcribing,
-                        now_ms(),
-                        None,
-                    );
-                    if matches!(
-                        store.fail_if_not_cancelled(&job.id, &error, now_ms()),
-                        Ok(false)
-                    ) {
-                        let _ = store.acknowledge_cancel(&job.id, now_ms());
+            loop {
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    process_next(&store, &mut processor, now_ms())
+                }));
+                match outcome {
+                    Ok(Ok(true)) => {}
+                    Ok(Ok(false)) | Ok(Err(_)) => break,
+                    Err(_) => {
+                        let _ = store.lock().unwrap().recover_interrupted(now_ms());
+                        processor.loaded = None;
+                        break;
                     }
                 }
             }
         }
     });
     WorkerHandle(sender)
+}
+
+const V4_VERSION: &str = "v4_e2e_ctc.int8";
+
+struct V4Models(ModelManager);
+
+#[tauri::command]
+async fn stream_model_installed(app: tauri::AppHandle) -> Result<bool, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("models-stream");
+    tauri::async_runtime::spawn_blocking(move || model_manager::stream_verified(&dir))
+        .await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn download_stream_model(app: tauri::AppHandle) -> Result<(), String> {
+    static INSTALL: Mutex<()> = Mutex::new(());
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("models-stream");
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = INSTALL.try_lock().map_err(|_| "Streaming model download already active".to_owned())?;
+        model_manager::install_stream(&dir).map_err(|error| error.to_string())
+    }).await.map_err(|error| error.to_string())?
+}
+
+fn selected_ctc(use_v4: Option<bool>, v4: &V4Models) -> Result<(model_manager::CtcModel, &'static str), String> {
+    if use_v4 == Some(true) {
+        if !v4.0.status().installed {
+            return Err("GigaAM v4 is not installed".into());
+        }
+        Ok((model_manager::CtcModel::V4, V4_VERSION))
+    } else {
+        Ok((model_manager::CtcModel::V3, "v3_e2e_ctc.int8"))
+    }
+}
+
+struct DesktopFileProcessor {
+    model_dir: PathBuf,
+    loaded: Option<(bool, NativeFileProcessor)>,
+    phrases: bool,
+}
+
+impl queue::FileProcessor for DesktopFileProcessor {
+    fn set_phrase_recognition(&mut self, enabled: bool) {
+        self.phrases = enabled;
+    }
+
+    fn process(
+        &mut self,
+        job: &Transcription,
+        set_total: &mut dyn FnMut(usize) -> Result<(), String>,
+        emit: &mut dyn FnMut(domain::TranscriptSegment) -> Result<(), String>,
+        is_cancelled: &dyn Fn() -> Result<bool, String>,
+    ) -> Result<f64, String> {
+        let use_v4 = job.model_version == V4_VERSION;
+        if !self.loaded.as_ref().is_some_and(|(version, _)| *version == use_v4) {
+            self.loaded = None;
+            let processor = if use_v4 {
+                NativeFileProcessor::load_model(&self.model_dir.with_file_name("models-v4"), model_manager::CtcModel::V4, None)
+            } else {
+                NativeFileProcessor::load(&self.model_dir)
+            }.map_err(|error| error.to_string())?;
+            self.loaded = Some((use_v4, processor));
+        }
+        let (_, processor) = self.loaded.as_mut().unwrap();
+        queue::FileProcessor::set_phrase_recognition(processor, self.phrases);
+        queue::FileProcessor::process(processor, job, set_total, emit, is_cancelled)
+    }
 }
 
 #[tauri::command]
@@ -1242,7 +1387,25 @@ fn model_status(models: tauri::State<'_, ModelManager>) -> ModelStatus {
 }
 
 #[tauri::command]
-fn model_directory(models:tauri::State<'_,ModelManager>)->String{models.directory().to_string_lossy().into_owned()}
+fn v4_model_status(models: tauri::State<'_, V4Models>) -> ModelStatus {
+    models.0.status()
+}
+
+#[tauri::command]
+fn download_v4_model(models: tauri::State<'_, V4Models>) -> Result<(), String> {
+    models.0.start(None).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn cancel_v4_model_download(models: tauri::State<'_, V4Models>) {
+    models.0.cancel();
+}
+
+#[tauri::command]
+fn model_directory(models: tauri::State<'_, ModelManager>, v4: tauri::State<'_, V4Models>, use_v4: Option<bool>) -> String {
+    let manager = if use_v4 == Some(true) { &v4.0 } else { models.inner() };
+    manager.directory().to_string_lossy().into_owned()
+}
 
 #[tauri::command]
 fn load_summary_settings(state:tauri::State<'_,Arc<Mutex<Store>>>)->Result<Option<serde_json::Value>,String>{
@@ -1283,6 +1446,9 @@ fn cancel_model_download(models: tauri::State<'_, ModelManager>) {
 #[tauri::command]
 fn start_live(
     source: LiveSource,
+    use_v4: Option<bool>,
+    streaming: Option<bool>,
+    v4: tauri::State<'_, V4Models>,
     microphone: String,
     archive_format: Option<ArchiveFormat>,
     live_name: Option<String>,
@@ -1291,6 +1457,7 @@ fn start_live(
     live: tauri::State<'_, LiveState>,
     app: tauri::AppHandle,
 ) -> Result<LiveStatus, String> {
+    let (ctc, version) = selected_ctc(use_v4, &v4)?;
     let _lifecycle = live
         .lifecycle
         .try_lock()
@@ -1356,7 +1523,7 @@ fn start_live(
         completed_ms: None,
         status: TranscriptionStatus::Transcribing,
         duration_seconds: None,
-        model_version: "v3_e2e_ctc.int8".into(),
+        model_version: version.into(),
         error: None,
         audio_path: None,
         completed_chunks: 0,
@@ -1385,7 +1552,7 @@ fn start_live(
         .path()
         .app_data_dir()
         .map_err(|error| error.to_string())?
-        .join("models");
+        .join(if use_v4 == Some(true) { "models-v4" } else { "models" });
     let (stop_tx, stop_rx) = mpsc::channel();
     let live_id = transcription.id.clone();
     let live_error = live.error.clone();
@@ -1393,6 +1560,21 @@ fn start_live(
     let live_gen = live.generation.clone();
     let my_gen = live.generation.fetch_add(1, Ordering::Relaxed) + 1;
     let inference_thread = std::thread::spawn(move || {
+        let mut draft = if streaming == Some(true) {
+            let result = (|| -> anyhow::Result<_> {
+                let mut model = stream_asr::StreamAsr::load(&model_dir.with_file_name("models-stream"))?;
+                let mic = model.state(0)?;
+                let system = model.state(0)?;
+                Ok((model, mic, system))
+            })();
+            match result {
+                Ok(draft) => Some(draft),
+                Err(error) => {
+                    let _ = app.emit("live-stream-error", error.to_string());
+                    None
+                }
+            }
+        } else { None };
         let log = |message: &str| {
             if let Some(path) = log_path.as_ref() {
                 debug_log(path, message);
@@ -1416,11 +1598,14 @@ fn start_live(
         };
         log("model load begin");
         let load_started = std::time::Instant::now();
-        let Ok(mut processor) = NativeFileProcessor::load_live(&model_dir) else {
+        let Ok(mut processor) = NativeFileProcessor::load_model(&model_dir, ctc, Some(2)) else {
             *live_error.lock().unwrap() = Some("Live transcription model is unavailable".into());
             log("model load FAILED");
             return;
         };
+        if let Some(enabled) = store.lock().ok().and_then(|store| store.phrase_recognition().ok()) {
+            queue::FileProcessor::set_phrase_recognition(&mut processor, enabled);
+        }
         log(&format!(
             "model load done in {}s",
             load_started.elapsed().as_secs()
@@ -1435,6 +1620,7 @@ fn start_live(
         let mut mic_quiet = 0.0;
         let mut system_quiet = 0.0;
         let mut previous_fed = (0_usize, 0_usize);
+        let mut last_ctc_tick = std::time::Instant::now();
         let mut last_stats = std::time::Instant::now();
         loop {
             if live_gen.load(Ordering::Relaxed) != my_gen {
@@ -1506,11 +1692,31 @@ fn start_live(
                     *live_error.lock().unwrap() = Some(error.to_string());
                     return;
                 }
-            } else if fed == previous_fed {
-                std::thread::sleep(std::time::Duration::from_millis(250));
+            } else if fed == previous_fed && (draft.is_none() || last_ctc_tick.elapsed().as_millis() < 1000) {
+                std::thread::sleep(std::time::Duration::from_millis(if draft.is_some() { 80 } else { 250 }));
                 continue;
             }
             previous_fed = fed;
+            if let Some((model, mic, system)) = draft.as_mut() {
+                let result = model.advance(mic, &mic_scanner, stopping)
+                    .and_then(|mic_changed| model.advance(system, &system_scanner, stopping)
+                        .map(|system_changed| mic_changed || system_changed));
+                match result {
+                    Ok(true) => {
+                        let _ = app.emit("live-stream-draft", (&live_id, [&mic.text, &system.text]));
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        let _ = app.emit("live-stream-error", error.to_string());
+                        draft = None;
+                    }
+                }
+            }
+            if draft.is_some() && !stopping && last_ctc_tick.elapsed().as_millis() < 1000 {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                continue;
+            }
+            last_ctc_tick = std::time::Instant::now();
             let tick_started = std::time::Instant::now();
             let mut emitted_counts = (0_usize, 0_usize);
             for (scanner, track, emitted, quiet) in [
@@ -1565,6 +1771,14 @@ fn start_live(
                     }
                 }
             }
+            if let Some((_, mic, system)) = draft.as_mut() {
+                let before = (mic.text.len(), system.text.len());
+                mic.discard_draft_before(mic_emitted);
+                system.discard_draft_before(system_emitted);
+                if before != (mic.text.len(), system.text.len()) {
+                    let _ = app.emit("live-stream-draft", (&live_id, [&mic.text, &system.text]));
+                }
+            }
             let tick_ms = tick_started.elapsed().as_millis();
             if stopping {
                 log(&format!("final flush took {tick_ms}ms"));
@@ -1577,7 +1791,7 @@ fn start_live(
             if stopping {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(1000));
+            std::thread::sleep(std::time::Duration::from_millis(if draft.is_some() { 80 } else { 1000 }));
         }
         log("inference loop exit");
     });
@@ -1943,11 +2157,13 @@ pub fn run() {
             let last_success_ms = std::fs::read_to_string(data_dir.join("library-backup/last-success-v2"))
                 .ok().and_then(|value| value.parse().ok());
             let automatic = std::fs::read_to_string(data_dir.join("library-backup-automatic")).is_ok_and(|value| value == "1");
-            let backup = Arc::new(Mutex::new(LibraryBackupStatus { last_success_ms, automatic, ..Default::default() }));
+            let yandex_automatic = std::fs::read_to_string(data_dir.join("yandex-backup-automatic")).is_ok_and(|value| value == "1");
+            let backup = Arc::new(Mutex::new(LibraryBackupStatus { last_success_ms, automatic, yandex_automatic, ..Default::default() }));
             start_library_backup_worker(data_dir.clone(), backup.clone());
             app.manage(backup);
             app.manage(worker);
             app.manage(ModelManager::new(model_dir));
+            app.manage(V4Models(ModelManager::for_model(data_dir.join("models-v4"), model_manager::CtcModel::V4)));
             app.manage(LiveState::new());
             if let Some(path) = app
                 .path()
@@ -1983,6 +2199,8 @@ pub fn run() {
             google_drive_connect,
             google_drive_disconnect,
             google_drive_connected,
+            yandex_disk_connection,
+            yandex_disk_connected,
             load_organization,
             save_organization,
             enqueue_files,
@@ -2018,6 +2236,11 @@ pub fn run() {
             stop_live,
             live_finalizing,
             model_status,
+            v4_model_status,
+            download_v4_model,
+            download_stream_model,
+            stream_model_installed,
+            cancel_v4_model_download,
             model_directory,
             load_summary_settings,
             save_summary_settings,

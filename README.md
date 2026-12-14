@@ -2,7 +2,7 @@
 
 > 🇷🇺 [Документация на русском](README.ru.md)
 
-Desktop application for **local Russian speech transcription**: import audio or video, or record a microphone and system audio live. Recognition runs on-device with GigaAM v3, Silero VAD, and ONNX Runtime; after the one-time model download, transcription works without an internet connection.
+Desktop application for **local Russian speech transcription**: import audio or video, or record a microphone and system audio live. After downloading the models, GigaAM v4 can show a draft during recording and produce the final transcript offline.
 
 **Project status:** actively developed, pre-1.0 · **Platforms:** Windows x64; macOS 15+ on Apple Silicon when a macOS asset is present in the release · **[Download the latest release](https://github.com/kwexz/GigaAM-Desktop/releases/latest)**
 
@@ -10,11 +10,13 @@ Release assets include a Windows x64 installer and portable executable. A signed
 
 ![GigaAM Desktop showing history, a mixed recording player, and an editable per-track transcript](docs/screenshot.jpg)
 
+[Исследования: распознавание, кодеки и диаризация](README.ru.md#исследования)
+
 ## What is implemented
 
 - Import supported audio and video, including Ogg/Opus (`.opus`), WAV, MP3, FLAC, WebM and MP4, or drag files into the app. Support depends on the container and audio codec.
 - Record the microphone, system audio, or both as separate tracks; pause/resume, adjust microphone gain, and archive audio as Ogg/Opus, FLAC, WAV, or MP3.
-- Run Silero VAD, chunking, and int8 GigaAM v3 E2E CTC locally through ONNX Runtime, with punctuation and text normalization.
+- Choose GigaAM v4 or v3 CTC for final transcripts and optionally show live drafts with v4 RNN-T. See the [model research (Russian)](docs/gigaam-v4-research.md).
 - Keep a durable SQLite queue and searchable history; interrupted jobs are marked and can be retried.
 - Play from transcript timestamps, group adjacent phrases, edit a group or individual segment, copy the transcript, and re-run recognition. Phrase timestamps are approximate model-frame boundaries; grouping and editing do not alter source audio.
 - Export TXT, SRT, WebVTT, or JSON while preserving microphone/system track labels.
@@ -23,7 +25,7 @@ Release assets include a Windows x64 installer and portable executable. A signed
 - Switch the application UI between Russian and English.
 - Generate summaries with a locally configured Ollama or GGUF backend, or an explicitly configured OpenAI-compatible API. Edit the prompt, use visual or Markdown editing, and stop generation. API summarization sends transcript text to the selected endpoint; stopping a request cannot guarantee a remote provider stops processing.
 - Organize recordings in folders by dragging, and stop file recognition without deleting the audio.
-- Optionally back up the entire desktop library to Google Drive. The backup mirrors the library's file layout, skips verified unchanged files, and resumes large uploads after an interruption. See the [backup and restore guide](docs/GOOGLE_DRIVE_BACKUP.md).
+- Optionally back up the entire desktop library to Google Drive or Yandex Disk from **Backups**. See the [backup and restore guide](docs/GOOGLE_DRIVE_BACKUP.md).
 - Check for a newer stable GitHub release in the background at startup; the notification links to the release and does not install anything automatically. Offline use is unaffected.
 
 The repository also contains an **experimental browser mode** with local OPFS audio and IndexedDB metadata; device capture and remote recognition have additional limitations. See [current Web support](docs/WEB_CURRENT_SUPPORT.md).

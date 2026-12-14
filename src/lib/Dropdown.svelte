@@ -1,11 +1,19 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
-	let { label, title, variant = 'footer', children, trigger, items, value, onchange, disabled = false }: { label: string; title?: string; variant?: 'header' | 'footer' | 'primary' | 'select'; children?: Snippet; trigger?: Snippet; items?: { value: string; label: string }[]; value?: string; onchange?: (value: string) => void; disabled?: boolean } = $props();
+	let { label, title, variant = 'footer', children, trigger, items, value, onchange, disabled = false, searchPlaceholder, emptyLabel }: { label: string; title?: string; variant?: 'header' | 'footer' | 'primary' | 'select'; children?: Snippet; trigger?: Snippet; items?: { value: string; label: string }[]; value?: string; onchange?: (value: string) => void; disabled?: boolean; searchPlaceholder?: string; emptyLabel?: string } = $props();
+	let query = $state('');
+	let visibleItems = $derived(items?.filter((item) => item.label.toLowerCase().includes(query.trim().toLowerCase())));
 </script>
 
-<details class:header={variant === 'header'} class:primary={variant === 'primary'} class:select={variant === 'select'}>
+<details class:header={variant === 'header'} class:primary={variant === 'primary'} class:select={variant === 'select'} ontoggle={(event) => { if (!event.currentTarget.open) query = ''; }}>
 	<summary aria-label={label} aria-disabled={disabled} {title} onclick={(event) => { if (disabled) event.preventDefault(); }}>{#if trigger}{@render trigger()}{:else}<span class="selected-label">{items?.find((item) => item.value === value)?.label ?? value ?? label}</span><svg class="chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>{/if}</summary>
-	<div class="menu" onclick={(event) => { if ((event.target as Element).closest('button,a')) event.currentTarget.closest('details')!.open = false; }} onkeydown={() => {}} role="presentation">{#if items}{#each items as item}<button type="button" aria-current={item.value === value ? 'true' : undefined} onclick={() => onchange?.(item.value)}>{item.label}</button>{/each}{:else if children}{@render children()}{/if}</div>
+	<div class="menu" onclick={(event) => { if ((event.target as Element).closest('button,a')) event.currentTarget.closest('details')!.open = false; }} onkeydown={() => {}} role="presentation">
+		{#if searchPlaceholder}<input class="menu-search" type="search" aria-label={searchPlaceholder} placeholder={searchPlaceholder} bind:value={query} />{/if}
+		{#if visibleItems}
+			{#each visibleItems as item}<button type="button" aria-current={item.value === value ? 'true' : undefined} onclick={() => onchange?.(item.value)}>{item.label}</button>
+			{:else}{#if emptyLabel}<small>{emptyLabel}</small>{/if}{/each}
+		{:else if children}{@render children()}{/if}
+	</div>
 </details>
 
 <style>
@@ -18,6 +26,7 @@
 	.select summary { width:100%; justify-content:space-between; font-weight:400; overflow:hidden; }
 	.selected-label { min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; text-align:left; }
 	.chevron { flex:none; }
+	.menu-search { position:sticky; top:0; z-index:1; min-width:0; padding:7px; border:1px solid #87958a88; border-radius:6px; background:Canvas; color:CanvasText; font:inherit; }
 	.header summary { line-height:1; }
 	.select summary[aria-disabled="true"] { opacity:.55; cursor:not-allowed; }
 	.select .menu { top:calc(100% + 4px); bottom:auto; right:0; min-width:100%; box-sizing:border-box; max-height:240px; overflow:auto; }

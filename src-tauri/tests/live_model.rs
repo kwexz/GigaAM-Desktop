@@ -64,7 +64,12 @@ fn chunk_fed_live_retains_three_phrase_anchors_on_each_track() {
         total_chunks: None,
         queue_visible: false,
     };
-    let mut file = NativeFileProcessor::load(&model).unwrap();
+    let ctc = if std::env::var_os("GIGAAM_TEST_V4").is_some() {
+        gigaam_desktop_lib::model_manager::CtcModel::V4
+    } else {
+        gigaam_desktop_lib::model_manager::CtcModel::V3
+    };
+    let mut file = NativeFileProcessor::load_model(&model, ctc, Some(2)).unwrap();
     let mut reference = Vec::new();
     file.process(
         &job,
@@ -91,7 +96,7 @@ fn chunk_fed_live_retains_three_phrase_anchors_on_each_track() {
         ] {
             let (model, audio, source, reference) = (&model, &audio, &source, &reference);
             workers.push(scope.spawn(move || {
-                let mut processor = NativeFileProcessor::load_live(&model).unwrap();
+                let mut processor = NativeFileProcessor::load_model(&model, ctc, Some(2)).unwrap();
                 let mut scanner = LiveScanner::new().unwrap();
                 let mut emitted = 0.0;
                 let mut quiet = 0.0;
